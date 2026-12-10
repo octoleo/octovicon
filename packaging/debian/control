@@ -1,0 +1,14 @@
+Package: octovicon
+Architecture: all
+Section: utils
+Priority: optional
+Maintainer: Llewellyn van der Merwe <llewellyn@vdm.io>
+Depends: python3, python3-paho-mqtt, ca-certificates, systemd (>= 252), dbus-user-session, init-system-helpers (>= 1.66)
+Recommends: bash-completion, man-db, libpam-systemd
+Suggests: conky
+Homepage: https://github.com/octoleo/octovicon
+Description: Victron GX telemetry for Conky and JSON consumers
+ OctoViCon connects to a Victron GX device using MQTT over WebSocket.
+ It writes key-value text for Conky, a dashboard JSON file for other
+ applications, and optional raw diagnostics. Run it in the foreground
+ or configure the systemd service for your user.

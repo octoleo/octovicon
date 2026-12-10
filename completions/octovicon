@@ -1,0 +1,67 @@
+# Bash completion for octovicon.
+_octovicon()
+{
+    local cur prev cword i word command= prefix= value= kind= options
+    local -a words
+    COMPREPLY=()
+    if declare -F _init_completion >/dev/null; then
+        _init_completion -n = || return
+    else
+        words=("${COMP_WORDS[@]}")
+        cword=$COMP_CWORD
+        cur=${words[cword]}
+        prev=${words[cword-1]}
+    fi
+
+    # A global --config FILE can precede the command. Its value can be any name.
+    for ((i=1; i<cword; i++)); do
+        word=${words[i]}
+        case "$word" in
+            --config) i=$((i + 1)) ;;
+            --config=*) ;;
+            configure|run|start|stop|restart|enable|disable|status|logs)
+                command=$word
+                break ;;
+        esac
+    done
+
+    value=$cur
+    if [[ $cur == --*=* ]]; then
+        prev=${cur%%=*}
+        prefix=$prev=
+        value=${cur#*=}
+    fi
+
+    case "$prev" in
+        --host) kind=hostname ;;
+        --cache-dir) kind=directory ;;
+        --config|--output|--text-output|--load-snapshot|--ca-file) kind=file ;;
+        --raw-output)
+            # The diagnostic filename is optional.
+            if [[ $value != -* || -n $prefix ]]; then kind=file; fi ;;
+        --write-interval) return 0 ;;
+    esac
+    if [[ -n $kind ]]; then
+        mapfile -t COMPREPLY < <(compgen -A "$kind" -- "$value")
+        if [[ $kind != hostname ]]; then
+            compopt -o filenames 2>/dev/null || :
+        fi
+        if [[ -n $prefix ]]; then
+            for i in "${!COMPREPLY[@]}"; do COMPREPLY[i]=$prefix${COMPREPLY[i]}; done
+        fi
+        return 0
+    fi
+
+    case "$command" in
+        '') options='configure run start stop restart enable disable status logs -h --help --version --config' ;;
+        configure|run)
+            options='-h --help --config --host --cache-dir --output --text-output --raw-output --no-raw-output --write-interval --compact-json --no-compact-json --raw-payloads --no-raw-payloads --debug --no-debug --ca-file --insecure --no-insecure'
+            if [[ $command == run ]]; then options+=' --load-snapshot --reset-auth'; fi ;;
+        enable|disable) options='-h --help --now' ;;
+        logs) options='-h --help -f --follow' ;;
+        *) options='-h --help' ;;
+    esac
+    mapfile -t COMPREPLY < <(compgen -W "$options" -- "$cur")
+}
+
+complete -F _octovicon octovicon

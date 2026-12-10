@@ -1,0 +1,16 @@
+[Unit]
+Description=OctoViCon dashboard data for Victron GX devices
+Documentation=man:octovicon(1)
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/octovicon run
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=15
+RestartPreventExitStatus=2 78
+
+[Install]
+WantedBy=default.target

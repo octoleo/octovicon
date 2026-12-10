@@ -1,49 +1,22 @@
-#!/usr/bin/env python3
-"""
-Conky / Victron Dashboard WebSocket Monitor
-
-A Venus OS / GX MQTT-over-WebSocket monitor that keeps the normal outputs
-clean and dashboard-ready, while still allowing a full raw diagnostic export
-when explicitly requested.
-
-Normal outputs:
-  ~/.cache/victron/status.json   Dashboard-ready structured JSON
-  ~/.cache/victron/conky.txt     Dashboard-ready key=value text
-
-Optional raw output:
-  ~/.cache/victron/raw.json      Full raw flat/tree values, payloads, last_seen
-
-Dependency on Ubuntu/Debian:
-  sudo apt update
-  sudo apt install -y python3-paho-mqtt
-
-Live run:
-  chmod +x conky.py
-  ./conky.py --host 192.168.30.5
-
-Live run with raw diagnostics:
-  ./conky.py --host 192.168.30.5 --raw-output
-  ./conky.py --host 192.168.30.5 --raw-output ~/.cache/victron/raw.json
-
-Offline test from the raw dumper snapshot:
-  ./conky.py --load-snapshot ~/.cache/victron/raw_mqtt_snapshot.json
-  ./conky.py --load-snapshot ~/.cache/victron/raw_mqtt_snapshot.json --raw-output
-
-Conky:
-  ${execi 2 cat ~/.cache/victron/conky.txt}
-"""
+#!/usr/bin/python3
+"""OctoViCon: read Victron GX telemetry and write Conky and JSON dashboards."""
 
 from __future__ import annotations
 
 import argparse
 import getpass
 import hashlib
+import ipaddress
+import math
 import json
 import os
 import re
 import signal
 import ssl
+import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -58,14 +31,16 @@ try:
 except ImportError:
     mqtt = None  # type: ignore[assignment]
 
-APP_NAME = "conky-victron-dashboard"
+APP_NAME = "octovicon"
+SOURCE_DIR = Path(__file__).resolve().parent
+VERSION = next(p for p in (SOURCE_DIR / "VERSION", SOURCE_DIR.parent / "VERSION") if p.is_file()).read_text().strip()
 SESSION_COOKIE = "VENUS_SESSION_ID"
 MQTT_PORT = 443
 MQTT_PATH = "/websocket-mqtt"
 KEEPALIVE_SECONDS = 30
 DEFAULT_WRITE_INTERVAL = 1.0
 SCHEMA_VERSION = 3
-RAW_OUTPUT_DEFAULT_SENTINEL = "__conky_DEFAULT_RAW_OUTPUT__"
+
 
 SYSTEM_STATE = {
     0: "Off",
@@ -165,24 +140,17 @@ def expand(path: str) -> Path:
     return Path(os.path.expanduser(path)).resolve()
 
 
-def mkdir_private(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(str(path), 0o700)
-    except OSError:
-        pass
-
-
 def atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    with tmp.open("w", encoding="utf-8") as handle:
-        handle.write(text)
-    os.replace(str(tmp), str(path))
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        os.chmod(str(path), mode)
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def atomic_write_json(path: Path, data: Any, compact: bool = False, mode: int = 0o644) -> None:
@@ -206,28 +174,7 @@ def load_json(path: Path) -> Dict[str, Any]:
 
 
 def save_private_json(path: Path, data: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True, ensure_ascii=False)
-            handle.write("\n")
-        os.replace(str(tmp), str(path))
-        os.chmod(str(path), 0o600)
-    finally:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
-
-
-def ssl_context_unverified() -> ssl.SSLContext:
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    return context
+    atomic_write_json(path, data, mode=0o600)
 
 
 def normalize_json_value(value: Any) -> Any:
@@ -487,21 +434,33 @@ def active_alarm_names(item: Dict[str, Any], prefix: str = "Alarms/") -> List[st
 # ---------------------------------------------------------------------------
 
 
+def url_host(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    # GX login sets its cookie on the redirect response. Never forward credentials.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def https_request(
     host: str,
     path: str,
+    context: ssl.SSLContext,
     data: Optional[bytes] = None,
     cookie: Optional[str] = None,
     timeout: int = 15,
 ) -> Tuple[int, str, CookieJar]:
     jar = CookieJar()
     opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=ssl_context_unverified()),
+        NoRedirect(),
+        urllib.request.HTTPSHandler(context=context),
         urllib.request.HTTPCookieProcessor(jar),
     )
 
     headers = {
-        "User-Agent": f"{APP_NAME}/1.0",
+        "User-Agent": f"{APP_NAME}/{VERSION}",
         "Accept": "*/*",
     }
     if data is not None:
@@ -510,7 +469,7 @@ def https_request(
         headers["Cookie"] = cookie
 
     request = urllib.request.Request(
-        url=f"https://{host}{path}",
+        url=f"https://{url_host(host)}{path}",
         data=data,
         headers=headers,
         method="POST" if data is not None else "GET",
@@ -541,21 +500,16 @@ def get_cookie_value(jar: CookieJar, name: str) -> Optional[str]:
     return None
 
 
-def validate_session(host: str, session_cookie: str) -> bool:
-    try:
-        status, _, _ = https_request(
-            host,
-            "/auth/test.php",
-            data=None,
-            cookie=cookie_header_from_value(session_cookie),
-            timeout=10,
-        )
-        return status == 200
-    except Exception:
-        return False
+def validate_session(host: str, session_cookie: str, context: ssl.SSLContext) -> bool:
+    status, _, _ = https_request(
+        host, "/auth/test.php", context, cookie=cookie_header_from_value(session_cookie), timeout=10,
+    )
+    if status >= 500:
+        raise RuntimeError(f"GX session validation failed (HTTP {status})")
+    return status == 200
 
 
-def login_session(host: str, gx_password: str) -> str:
+def login_session(host: str, gx_password: str, context: ssl.SSLContext) -> str:
     form = urllib.parse.urlencode(
         {
             "username": "remoteconsole",
@@ -563,29 +517,26 @@ def login_session(host: str, gx_password: str) -> str:
         }
     ).encode("utf-8")
 
-    status, body, jar = https_request(host, "/auth/login.php?page=/", data=form, timeout=15)
+    status, _, jar = https_request(host, "/auth/login.php?page=/", context, data=form, timeout=15)
     session = get_cookie_value(jar, SESSION_COOKIE)
 
     if not session:
-        snippet = " ".join(body[:300].split())
-        raise RuntimeError(
-            f"login did not return {SESSION_COOKIE}; HTTP {status}; response starts with: {snippet!r}"
-        )
+        raise RuntimeError(f"login did not return {SESSION_COOKIE} (HTTP {status})")
 
-    if not validate_session(host, session):
+    if not validate_session(host, session, context):
         raise RuntimeError("login returned a session cookie, but /auth/test.php did not accept it")
 
     return session
 
 
-def ensure_session(host: str, auth_file: Path, reset_auth: bool) -> Dict[str, str]:
+def ensure_session(host: str, auth_file: Path, reset_auth: bool, context: ssl.SSLContext) -> Dict[str, str]:
     if reset_auth and auth_file.exists():
         auth_file.unlink()
 
     auth = load_json(auth_file)
     session = auth.get("session_cookie")
     if auth.get("type") == "venus_session" and auth.get("host") == host and isinstance(session, str) and session:
-        if validate_session(host, session):
+        if validate_session(host, session, context):
             log("Using saved Venus web session")
             return {
                 "type": "venus_session",
@@ -595,13 +546,15 @@ def ensure_session(host: str, auth_file: Path, reset_auth: bool) -> Dict[str, st
             }
         log("Saved Venus web session is no longer valid; asking for GX password")
 
+    if not sys.stdin.isatty():
+        fatal("GX login required. Run octovicon run in a terminal to authenticate, then start the service.", 2)
     gx_password = getpass.getpass(f"GX password for {host}: ")
     if not gx_password:
         fatal("No GX password entered.")
 
     log("Authenticating to Venus over HTTPS")
     try:
-        session = login_session(host, gx_password)
+        session = login_session(host, gx_password, context)
     except Exception as exc:
         fatal(f"Could not authenticate to Venus: {exc}")
 
@@ -661,6 +614,8 @@ class VictronMonitor:
         include_raw_payloads: bool,
         debug: bool,
     ) -> None:
+        self.data_lock = threading.Lock()
+        self.tls_context: Optional[ssl.SSLContext] = None
         self.host = host
         self.session_cookie = session_cookie
         self.output_json = output_json
@@ -687,7 +642,7 @@ class VictronMonitor:
 
         state = load_json(self.state_file)
         cached_portal = state.get("portal_id")
-        if isinstance(cached_portal, str) and cached_portal:
+        if state.get("host") == self.host and isinstance(cached_portal, str) and cached_portal:
             self.portal_id = cached_portal
 
     def debug_log(self, message: str) -> None:
@@ -703,35 +658,25 @@ class VictronMonitor:
                 "  sudo apt install -y python3-paho-mqtt"
             )
 
-        client_id = f"conky-victron-{os.getpid()}-{int(time.time())}"
-
-        try:
-            client = mqtt.Client(
-                mqtt.CallbackAPIVersion.VERSION1,
-                client_id=client_id,
-                protocol=mqtt.MQTTv311,
-                transport="websockets",
-            )
-        except Exception:
-            client = mqtt.Client(
-                client_id=client_id,
-                protocol=mqtt.MQTTv311,
-                transport="websockets",
-            )
+        options = {}
+        if hasattr(mqtt, "CallbackAPIVersion"):
+            options["callback_api_version"] = mqtt.CallbackAPIVersion.VERSION1
+        client = mqtt.Client(client_id=f"octovicon-{os.getpid()}-{int(time.time())}",
+                             protocol=mqtt.MQTTv311, transport="websockets", **options)
 
         client.ws_set_options(
             path=MQTT_PATH,
             headers={
                 "Cookie": cookie_header_from_value(self.session_cookie),
-                "Origin": f"https://{self.host}",
-                "User-Agent": f"{APP_NAME}/1.0",
+                "Origin": f"https://{url_host(self.host)}",
+                "User-Agent": f"{APP_NAME}/{VERSION}",
             },
         )
-        client.tls_set_context(ssl_context_unverified())
-        try:
+        if self.tls_context is None:
+            raise RuntimeError("TLS context was not configured")
+        client.tls_set_context(self.tls_context)
+        if self.tls_context.verify_mode == ssl.CERT_NONE:
             client.tls_insecure_set(True)
-        except Exception:
-            pass
 
         client.on_connect = self.on_connect
         client.on_disconnect = self.on_disconnect
@@ -752,7 +697,9 @@ class VictronMonitor:
             code = 0 if str(rc).lower() in ("success", "0") else 1
 
         if code != 0:
-            fatal(f"MQTT CONNECT failed with code {rc}")
+            self.connected = False
+            log(f"GX refused the MQTT connection ({rc}); retrying")
+            return
 
         self.connected = True
         log(f"Connected to wss://{self.host}:{MQTT_PORT}{MQTT_PATH}")
@@ -776,6 +723,10 @@ class VictronMonitor:
         self.debug_log(f"Subscribed: mid={mid}")
 
     def on_message(self, client: Any, userdata: Any, message: Any) -> None:
+        with self.data_lock:
+            self.update_message(message)
+
+    def update_message(self, message: Any) -> None:
         topic = str(message.topic)
         portal_id = portal_from_topic(topic)
         if portal_id and portal_id != self.portal_id:
@@ -916,24 +867,21 @@ class VictronMonitor:
             for item in batteries:
                 if isinstance(item, dict) and item.get("active_battery_service") is True:
                     return item
-            for item in batteries:
-                if isinstance(item, dict):
-                    return item
+            if len(batteries) == 1 and isinstance(batteries[0], dict):
+                return batteries[0]
         return {}
 
-    def discover_instance(self, service_type: str) -> Optional[str]:
-        prefix = f"{service_type}/"
-        for path in sorted(self.values):
-            if path.startswith(prefix) and path.endswith("/DeviceInstance"):
-                parts = path.split("/")
-                if len(parts) >= 2:
-                    return parts[1]
-        for path in sorted(self.values):
-            if path.startswith(prefix):
-                parts = path.split("/")
-                if len(parts) >= 2:
-                    return parts[1]
-        return None
+    @staticmethod
+    def device_prefix(service: str, devices: Dict[str, Any], *selections: Any) -> str:
+        for selection in selections:
+            name, slash, instance = str(selection).rpartition("/")
+            if slash and name not in (service, f"com.victronenergy.{service}"):
+                continue
+            if instance in devices:
+                return f"{service}/{instance}"
+        if len(devices) == 1:
+            return f"{service}/{next(iter(devices))}"
+        return ""  # Multiple devices and no match. Do not attribute another device's data.
 
     def build_extra_dashboard_values(self) -> Dict[str, Any]:
         extra: Dict[str, Any] = {}
@@ -1402,6 +1350,11 @@ class VictronMonitor:
         vebus = self.format_vebus()
         temperatures = self.format_temperatures()
 
+        active_battery_service = active_battery.get("id") or values.get("system/0/ActiveBatteryService")
+        battery = self.device_prefix("battery", batteries, active_battery_service, values.get("system/0/ActiveBmsInstance"))
+        vebus_path = self.device_prefix("vebus", vebus, values.get("system/0/VebusInstance"))
+        grid = self.device_prefix("grid", grid_meters)
+
         system_state_code = int_or_none(first_value(values, ["system/0/SystemState/State", "system/0/Dc/Battery/State"]))
         ac_source_code = int_or_none(values.get("system/0/Ac/ActiveIn/Source"))
 
@@ -1416,9 +1369,7 @@ class VictronMonitor:
         ac_genset_phases = phase_values(values, "system/0/Ac/Genset")
 
         # Grid: use the system AC grid aggregate first; fall back to grid meter.
-        grid_power = first_number(values, ["system/0/Ac/Grid/L1/Power", "grid/0/Ac/Power"])
-        if grid_power is None:
-            grid_power = sum_phase_power(ac_grid_phases)
+        grid_power = self.total_for_ac_group("system/0/Ac/Grid")
         if grid_power is None:
             grid_power = sum_numbers(meter.get("power_w") for meter in grid_meters.values())
         grid_power = grid_power if grid_power is not None else 0.0
@@ -1437,7 +1388,7 @@ class VictronMonitor:
         dc_pv_power = first_number(values, ["system/0/Dc/Pv/Power"])
         if dc_pv_power is None:
             dc_pv_power = sum_numbers(
-                first_number(charger, ["Link/Yield/Power", "Yield/Power", "calculated_charge_power_w"])
+                first_number(charger, ["link_yield_power_w", "yield_power_w", "calculated_charge_power_w"])
                 for charger in solarchargers.values()
             )
 
@@ -1450,9 +1401,9 @@ class VictronMonitor:
         solar_total_power = sum_numbers([dc_pv_power, ac_pv_power])
 
         # Battery/inverter-charger signs: keep signed value and split into dashboard-ready charge/discharge buckets.
-        battery_voltage = first_value(values, ["system/0/Dc/Battery/Voltage", "battery/512/Dc/0/Voltage"])
-        battery_current = first_value(values, ["system/0/Dc/Battery/Current", "battery/512/Dc/0/Current"])
-        battery_power = first_number(values, ["system/0/Dc/Battery/Power", "battery/512/Dc/0/Power"])
+        battery_voltage = first_value(values, ["system/0/Dc/Battery/Voltage", f"{battery}/Dc/0/Voltage"])
+        battery_current = first_value(values, ["system/0/Dc/Battery/Current", f"{battery}/Dc/0/Current"])
+        battery_power = first_number(values, ["system/0/Dc/Battery/Power", f"{battery}/Dc/0/Power"])
         if battery_power is None:
             volts = as_number(battery_voltage)
             amps = as_number(battery_current)
@@ -1463,10 +1414,9 @@ class VictronMonitor:
         inverter_charger_power = first_number(values, ["system/0/Dc/InverterCharger/Power", "system/0/Dc/Vebus/Power"])
         inverter_charger_current = first_number(values, ["system/0/Dc/InverterCharger/Current", "system/0/Dc/Vebus/Current"])
 
-        active_battery_service = active_battery.get("id") or values.get("system/0/ActiveBatteryService")
         active_battery_name = active_battery.get("name") or first_value(
             values,
-            ["system/0/AutoSelectedBatteryService", "battery/512/CustomName", "battery/512/ProductName"],
+            ["system/0/AutoSelectedBatteryService", f"{battery}/CustomName", f"{battery}/ProductName"],
         )
 
         dashboard = {
@@ -1505,24 +1455,24 @@ class VictronMonitor:
                 "name": active_battery_name,
                 "service_id": active_battery_service,
                 "active_bms_instance": values.get("system/0/ActiveBmsInstance"),
-                "soc_percent": clean_number(first_value(values, ["system/0/Dc/Battery/Soc", "battery/512/Soc"])),
-                "soh_percent": clean_number(first_value(values, ["battery/512/Soh"])),
+                "soc_percent": clean_number(first_value(values, ["system/0/Dc/Battery/Soc", f"{battery}/Soc"])),
+                "soh_percent": clean_number(first_value(values, [f"{battery}/Soh"])),
                 "voltage_v": clean_number(active_battery.get("voltage", battery_voltage)),
                 "current_a": clean_number(active_battery.get("current", battery_current)),
                 "power_w": clean_number(active_battery.get("power", battery_power)),
                 "charge_power_w": clean_number(max_zero(active_battery.get("power", battery_power))),
                 "discharge_power_w": clean_number(negative_as_positive(active_battery.get("power", battery_power))),
                 "direction": signed_direction(active_battery.get("power", battery_power), "charging", "discharging"),
-                "temperature_c": clean_number(active_battery.get("temperature", first_value(values, ["system/0/Dc/Battery/Temperature", "battery/512/Dc/0/Temperature"]))),
+                "temperature_c": clean_number(active_battery.get("temperature", first_value(values, ["system/0/Dc/Battery/Temperature", f"{battery}/Dc/0/Temperature"]))),
                 "state_code": clean_number(active_battery.get("state", values.get("system/0/Dc/Battery/State"))),
                 "charge_voltage_v": clean_number(values.get("system/0/Dc/Battery/ChargeVoltage")),
                 "time_to_go_seconds": clean_number(values.get("system/0/Dc/Battery/TimeToGo")),
-                "installed_capacity_ah": clean_number(first_value(values, ["battery/512/InstalledCapacity", "battery/512/Capacity", "vebus/276/Dc/0/Capacity"])),
+                "installed_capacity_ah": clean_number(first_value(values, [f"{battery}/InstalledCapacity", f"{battery}/Capacity", f"{vebus_path}/Dc/0/Capacity"])),
                 "limits": {
-                    "low_voltage_v": clean_number(first_value(values, ["battery/512/Info/BatteryLowVoltage", "vebus/276/BatteryOperationalLimits/BatteryLowVoltage"])),
-                    "max_charge_current_a": clean_number(first_value(values, ["battery/512/Info/MaxChargeCurrent", "vebus/276/BatteryOperationalLimits/MaxChargeCurrent"])),
-                    "max_charge_voltage_v": clean_number(first_value(values, ["battery/512/Info/MaxChargeVoltage", "vebus/276/BatteryOperationalLimits/MaxChargeVoltage"])),
-                    "max_discharge_current_a": clean_number(first_value(values, ["battery/512/Info/MaxDischargeCurrent", "vebus/276/BatteryOperationalLimits/MaxDischargeCurrent"])),
+                    "low_voltage_v": clean_number(first_value(values, [f"{battery}/Info/BatteryLowVoltage", f"{vebus_path}/BatteryOperationalLimits/BatteryLowVoltage"])),
+                    "max_charge_current_a": clean_number(first_value(values, [f"{battery}/Info/MaxChargeCurrent", f"{vebus_path}/BatteryOperationalLimits/MaxChargeCurrent"])),
+                    "max_charge_voltage_v": clean_number(first_value(values, [f"{battery}/Info/MaxChargeVoltage", f"{vebus_path}/BatteryOperationalLimits/MaxChargeVoltage"])),
+                    "max_discharge_current_a": clean_number(first_value(values, [f"{battery}/Info/MaxDischargeCurrent", f"{vebus_path}/BatteryOperationalLimits/MaxDischargeCurrent"])),
                 },
                 "batteries": batteries,
             },
@@ -1544,12 +1494,12 @@ class VictronMonitor:
                 "import_power_w": clean_number(max_zero(grid_power)),
                 "export_power_w": clean_number(negative_as_positive(grid_power)),
                 "direction": signed_direction(grid_power, "import", "export"),
-                "voltage_v": clean_number(first_value(values, ["grid/0/Ac/L1/Voltage", "system/0/Ac/Grid/L1/Voltage"])),
-                "current_a": clean_number(first_value(values, ["grid/0/Ac/L1/Current", "system/0/Ac/Grid/L1/Current"])),
-                "frequency_hz": clean_number(values.get("grid/0/Ac/Frequency")),
-                "power_factor": clean_number(values.get("grid/0/Ac/PowerFactor")),
-                "energy_forward_kwh": clean_number(values.get("grid/0/Ac/Energy/Forward")),
-                "energy_reverse_kwh": clean_number(values.get("grid/0/Ac/Energy/Reverse")),
+                "voltage_v": clean_number(first_value(values, [f"{grid}/Ac/L1/Voltage", "system/0/Ac/Grid/L1/Voltage"])),
+                "current_a": clean_number(first_value(values, [f"{grid}/Ac/L1/Current", "system/0/Ac/Grid/L1/Current"])),
+                "frequency_hz": clean_number(values.get(f"{grid}/Ac/Frequency")),
+                "power_factor": clean_number(values.get(f"{grid}/Ac/PowerFactor")),
+                "energy_forward_kwh": clean_number(values.get(f"{grid}/Ac/Energy/Forward")),
+                "energy_reverse_kwh": clean_number(values.get(f"{grid}/Ac/Energy/Reverse")),
                 "phases": ac_grid_phases,
                 "meters": grid_meters,
             },
@@ -1617,7 +1567,7 @@ class VictronMonitor:
             "timestamp_utc": utc_now(),
             "connection": {
                 "host": self.host,
-                "url": f"wss://{self.host}:{MQTT_PORT}{MQTT_PATH}" if self.host else None,
+                "url": f"wss://{url_host(self.host)}:{MQTT_PORT}{MQTT_PATH}" if self.host else None,
                 "connected": self.connected,
                 "portal_id": self.portal_id,
                 "message_count": self.message_count,
@@ -1640,7 +1590,7 @@ class VictronMonitor:
             "timestamp_utc": utc_now(),
             "connection": {
                 "host": self.host,
-                "url": f"wss://{self.host}:{MQTT_PORT}{MQTT_PATH}" if self.host else None,
+                "url": f"wss://{url_host(self.host)}:{MQTT_PORT}{MQTT_PATH}" if self.host else None,
                 "connected": self.connected,
                 "portal_id": self.portal_id,
                 "message_count": self.message_count,
@@ -1807,12 +1757,13 @@ class VictronMonitor:
         return "".join(f"{key}={conky_scalar(value)}\n" for key, value in lines)
 
     def write_outputs(self) -> None:
-        status = self.build_status()
+        with self.data_lock:
+            status = self.build_status()
+            raw = self.build_raw_output() if self.raw_output_json is not None else None
         atomic_write_json(self.output_json, status, compact=self.compact_json)
         atomic_write_text(self.output_text, self.conky_text(status))
-
-        if self.raw_output_json is not None:
-            atomic_write_json(self.raw_output_json, self.build_raw_output(), compact=self.compact_json)
+        if self.raw_output_json is not None and raw is not None:
+            atomic_write_json(self.raw_output_json, raw, compact=self.compact_json, mode=0o600)
 
     def stop(self) -> None:
         self.running = False
@@ -1845,12 +1796,21 @@ class VictronMonitor:
 
                 time.sleep(0.2)
         finally:
+            self.client.disconnect()
+            self.client.loop_stop()
+            self.connected = False
             self.write_outputs()
-            if self.client is not None:
-                self.client.loop_stop()
-                self.client.disconnect()
 
     def load_snapshot_data(self, data: Dict[str, Any]) -> None:
+        if isinstance(data.get("values_flat"), dict):
+            # Accept the diagnostic export produced by --raw-output as an input.
+            connection = data.get("connection", {})
+            if not isinstance(connection, dict):
+                raise ValueError("Snapshot connection must be an object")
+            data = {**connection, "latest_values": data["values_flat"],
+                    "latest_payloads": data.get("payloads_flat"), "last_seen": data.get("last_seen_flat")}
+        if not isinstance(data.get("latest_values"), dict):
+            raise ValueError("Snapshot must contain a latest_values or values_flat object")
         self.host = str(data.get("host") or self.host or "snapshot")
         self.portal_id = str(data.get("portal_id") or "") or None
         self.connected = False
@@ -1878,124 +1838,211 @@ class VictronMonitor:
 # ---------------------------------------------------------------------------
 
 
-def parse_args(argv: List[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Victron Venus OS HTTPS/WSS MQTT monitor with dashboard-ready Conky output and optional raw diagnostics.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-    parser.add_argument("host_arg", nargs="?", help="GX device IP/hostname")
-    parser.add_argument("--host", dest="host", help="GX device IP/hostname")
-    parser.add_argument("--cache-dir", default="~/.cache/victron", help="Cache/output directory")
-    parser.add_argument("--output", default=None, help="Dashboard JSON output file")
-    parser.add_argument("--text-output", default=None, help="Conky dashboard text output file")
-    parser.add_argument(
-        "--raw-output",
-        "--output-raw",
-        nargs="?",
-        const=RAW_OUTPUT_DEFAULT_SENTINEL,
-        default=None,
-        help="Write full raw diagnostic JSON. With no path, writes <cache-dir>/raw.json.",
-    )
-    parser.add_argument("--write-interval", type=float, default=DEFAULT_WRITE_INTERVAL, help="Local file write interval in seconds")
-    parser.add_argument("--compact-json", action="store_true", help="Write compact JSON")
-    parser.add_argument("--no-raw-payloads", action="store_true", help="When --raw-output is used, omit original raw MQTT payload objects")
-    parser.add_argument("--include-raw", action="store_true", help="Compatibility alias for --raw-output with the default raw.json path")
-    parser.add_argument("--reset-auth", action="store_true", help="Delete saved session and ask for GX password again")
-    parser.add_argument("--debug", action="store_true", help="Verbose MQTT debug logging")
-    parser.add_argument("--load-snapshot", default=None, help="Build outputs from a raw_mqtt_snapshot.json file without connecting")
-    args = parser.parse_args(argv)
+def xdg_directory(variable: str, fallback: str) -> Path:
+    base = Path(os.environ.get(variable, ""))
+    return (base if base.is_absolute() else Path.home() / fallback) / APP_NAME
 
-    args.host = args.host or args.host_arg
-    if not args.host and not args.load_snapshot:
-        parser.error("A GX host is required, for example: ./conky.py --host 192.168.30.5")
+
+def parse_args(argv: List[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog=APP_NAME, description=__doc__, allow_abbrev=False)
+    parser.add_argument("--version", action="version", version=f"OctoViCon {VERSION}")
+    config_help = "Settings file for configure or run (default: $XDG_CONFIG_HOME/octovicon/config.json)"
+    parser.add_argument("--config", metavar="FILE", help=config_help, default=argparse.SUPPRESS)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, summary in (("configure", "Save monitor settings for this user"),
+                          ("run", "Read GX telemetry or render an offline snapshot")):
+        p = commands.add_parser(name, help=summary, description=summary, allow_abbrev=False,
+                                argument_default=argparse.SUPPRESS)
+        p.add_argument("--config", metavar="FILE", help=config_help)
+        p.add_argument("--host", help="GX hostname or IP address")
+        p.add_argument("--cache-dir", metavar="DIR", help="Directory for dashboard, state and session files")
+        p.add_argument("--output", metavar="FILE", help="Dashboard JSON path (default: CACHE/status.json)")
+        p.add_argument("--text-output", metavar="FILE", help="Conky text path (default: CACHE/conky.txt)")
+        raw = p.add_mutually_exclusive_group()
+        raw.add_argument("--raw-output", nargs="?", const=True, metavar="FILE",
+                         help="Write raw diagnostics (default path: CACHE/raw.json)")
+        raw.add_argument("--no-raw-output", dest="raw_output", action="store_false", help="Disable raw diagnostics")
+        p.add_argument("--write-interval", type=float, metavar="SECONDS", help="Output interval (default 1; minimum 0.2)")
+        p.add_argument("--compact-json", action=argparse.BooleanOptionalAction, help="Minify JSON output")
+        p.add_argument("--raw-payloads", action=argparse.BooleanOptionalAction, help="Include MQTT payloads in raw exports")
+        p.add_argument("--debug", action=argparse.BooleanOptionalAction, help="Log MQTT activity")
+        tls = p.add_mutually_exclusive_group()
+        tls.add_argument("--ca-file", metavar="PEM", help="Verify GX TLS against this certificate bundle")
+        tls.add_argument("--insecure", action=argparse.BooleanOptionalAction,
+                         help="Skip GX TLS certificate verification (unsafe on untrusted networks)")
+        if name == "run":
+            p.add_argument("--reset-auth", action="store_true", help="Discard the saved login and authenticate in a terminal")
+            p.add_argument("--load-snapshot", metavar="FILE", help="Render a raw snapshot without connecting to the GX")
+    for command, summary in (
+        ("start", "Start the service"), ("stop", "Stop the service"), ("restart", "Restart the service"),
+        ("status", "Show user service status"), ("enable", "Enable on future user sessions"),
+        ("disable", "Disable on future user sessions"), ("logs", "Read the service journal"),
+    ):
+        p = commands.add_parser(command, help=summary, description=summary, allow_abbrev=False)
+        if command in {"enable", "disable"}:
+            p.add_argument("--now", action="store_true", help="Also start or stop the service immediately")
+        if command == "logs":
+            p.add_argument("-f", "--follow", action="store_true", help="Follow new journal entries")
+    args = parser.parse_args(argv)
+    if hasattr(args, "config") and args.command not in {"configure", "run"}:
+        parser.error("--config applies to configure and run; the user service reads the default configuration")
     return args
 
 
-def resolve_raw_output_path(raw_output_arg: Optional[str], include_raw: bool, cache_dir: Path) -> Optional[Path]:
-    if include_raw and raw_output_arg is None:
-        raw_output_arg = RAW_OUTPUT_DEFAULT_SENTINEL
-    if raw_output_arg is None:
-        return None
-    if raw_output_arg == RAW_OUTPUT_DEFAULT_SENTINEL:
-        return cache_dir / "raw.json"
-    return expand(raw_output_arg)
+def validate_host(host: str) -> str:
+    if host.startswith("[") and host.endswith("]"):
+        return str(ipaddress.IPv6Address(host[1:-1]))
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    if (len(host) > 253 or not all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                                   for label in host.removesuffix(".").split("."))):
+        raise ValueError("host must be a hostname or IP address without a scheme, port or path")
+    return host.lower()
 
 
-def build_monitor_from_args(args: argparse.Namespace, host: str, cache_dir: Path) -> VictronMonitor:
-    state_file = cache_dir / "state.json"
-    output_json = expand(args.output) if args.output else cache_dir / "status.json"
-    output_text = expand(args.text_output) if args.text_output else cache_dir / "conky.txt"
-    raw_output_json = resolve_raw_output_path(args.raw_output, bool(args.include_raw), cache_dir)
+def read_config(path: Path) -> Dict[str, Any]:
+    try:
+        with path.open(encoding="utf-8") as handle:
+            config = json.load(handle)
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as exc:
+        raise ValueError(f"Could not read settings from {path}: {exc}") from exc
+    if not isinstance(config, dict):
+        raise ValueError(f"Expected a JSON object in {path}")
+    return config
 
-    return VictronMonitor(
-        host=host,
-        session_cookie="",
-        output_json=output_json,
-        output_text=output_text,
-        raw_output_json=raw_output_json,
-        state_file=state_file,
-        write_interval=max(0.2, float(args.write_interval)),
-        compact_json=bool(args.compact_json),
-        include_raw_payloads=not bool(args.no_raw_payloads),
-        debug=bool(args.debug),
-    )
+
+def monitor_settings(args: argparse.Namespace, config_path: Path) -> Dict[str, Any]:
+    defaults = {
+        "host": None, "cache_dir": str(xdg_directory("XDG_CACHE_HOME", ".cache")),
+        "output": None, "text_output": None, "raw_output": False,
+        "write_interval": DEFAULT_WRITE_INTERVAL, "compact_json": False, "raw_payloads": True,
+        "debug": False, "ca_file": None, "insecure": False,
+    }
+    configured = read_config(config_path)
+    unknown = set(configured) - defaults.keys()
+    if unknown:
+        raise ValueError(f"Unknown configuration settings: {', '.join(sorted(unknown))}")
+    result = {**defaults, **configured, **{k: v for k, v in vars(args).items() if k in defaults}}
+    if hasattr(args, "ca_file"):
+        result["insecure"] = False
+    for key in ("compact_json", "raw_payloads", "debug", "insecure"):
+        if not isinstance(result[key], bool):
+            raise ValueError(f"{key} must be true or false")
+    for key in ("host", "cache_dir", "output", "text_output", "ca_file", "raw_output"):
+        value = result[key]
+        if key == "raw_output" and isinstance(value, bool):
+            continue
+        if value is None and key not in ("cache_dir", "raw_output"):
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{key} must be a nonempty string")
+        result[key] = validate_host(value) if key == "host" else str(expand(value))
+    interval = result["write_interval"]
+    if (isinstance(interval, bool) or not isinstance(interval, (float, int)) or
+            not math.isfinite(interval) or interval < 0.2):
+        raise ValueError("write_interval must be a finite number of at least 0.2 seconds")
+    return result
+
+
+def monitor_paths(settings: Dict[str, Any], config: Path, snapshot: Optional[str]) -> Tuple[Path, Path, Optional[Path]]:
+    cache = Path(settings["cache_dir"])
+    status = Path(settings["output"] or cache / "status.json")
+    text = Path(settings["text_output"] or cache / "conky.txt")
+    raw_arg = settings["raw_output"]
+    raw = cache / "raw.json" if raw_arg is True else (Path(raw_arg) if raw_arg else None)
+    paths = [config, cache / "auth.json", cache / "state.json", status, text]
+    if raw:
+        paths.append(raw)
+    if snapshot:
+        paths.append(expand(snapshot))
+    if settings["ca_file"]:
+        paths.append(Path(settings["ca_file"]))
+    resolved = [p.resolve() for p in paths]
+    if len(set(resolved)) != len(resolved) or cache.resolve() in resolved:
+        raise ValueError("Configuration, output, session, state, certificate and snapshot paths must be distinct")
+    return status, text, raw
+
+
+def operate_service(args: argparse.Namespace) -> int:
+    service = f"{APP_NAME}.service"
+    if args.command == "logs":
+        command = ["journalctl", "--user", "--unit", service]
+        if args.follow:
+            command.append("--follow")
+    else:
+        command = ["systemctl", "--user", args.command]
+        if getattr(args, "now", False):
+            command.append("--now")
+        command.append(service)
+    return subprocess.run(command, check=False).returncode
 
 
 def main(argv: List[str]) -> int:
     args = parse_args(argv)
-
-    cache_dir = expand(args.cache_dir)
-    mkdir_private(cache_dir)
-
-    if args.load_snapshot:
-        snapshot_path = expand(str(args.load_snapshot))
-        data = load_json(snapshot_path)
-        if not data:
-            fatal(f"Could not read snapshot JSON: {snapshot_path}")
-        host = str(args.host or data.get("host") or "snapshot")
-        monitor = build_monitor_from_args(args, host, cache_dir)
-        monitor.load_snapshot_data(data)
-        monitor.write_outputs()
-        log(f"Built outputs from snapshot: {snapshot_path}")
-        log(f"Dashboard JSON output -> {monitor.output_json}")
-        log(f"Conky output -> {monitor.output_text}")
-        if monitor.raw_output_json is not None:
-            log(f"Raw diagnostic output -> {monitor.raw_output_json}")
-        return 0
-
-    host = str(args.host).strip()
-    auth_file = cache_dir / "auth.json"
-
-    if mqtt is None:
-        fatal(
-            "Missing dependency: paho-mqtt\n\n"
-            "Install it with:\n"
-            "  sudo apt update\n"
-            "  sudo apt install -y python3-paho-mqtt"
+    config_path = (expand(args.config) if hasattr(args, "config")
+                   else xdg_directory("XDG_CONFIG_HOME", ".config") / "config.json")
+    try:
+        if args.command not in {"configure", "run"}:
+            return operate_service(args)
+        settings = monitor_settings(args, config_path)
+        snapshot = getattr(args, "load_snapshot", None)
+        status, text, raw = monitor_paths(settings, config_path, snapshot)
+        if not settings["host"] and not snapshot:
+            raise ValueError("Set a GX host with octovicon configure --host HOST")
+        if args.command == "configure":
+            save_private_json(config_path, settings)
+            print(f"Saved settings to {config_path}")
+            return 0
+        if snapshot and getattr(args, "reset_auth", False):
+            raise ValueError("--reset-auth cannot be used with --load-snapshot")
+        cache_dir = Path(settings["cache_dir"])
+        cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        monitor = VictronMonitor(
+            host=settings["host"] or "snapshot", session_cookie="", output_json=status, output_text=text,
+            raw_output_json=raw, state_file=cache_dir / "state.json", write_interval=settings["write_interval"],
+            compact_json=settings["compact_json"], include_raw_payloads=settings["raw_payloads"], debug=settings["debug"],
         )
-
-    log("Starting conky Victron WebSocket monitor")
-    log("Security model: HTTPS browser-session auth + WSS MQTT; self-signed certificate ignored")
-    if resolve_raw_output_path(args.raw_output, bool(args.include_raw), cache_dir):
-        log("Data model: dashboard status/conky outputs plus separate raw diagnostic output")
-    else:
-        log("Data model: dashboard status/conky outputs only; raw diagnostic output disabled")
-
-    auth = ensure_session(host, auth_file, bool(args.reset_auth))
-    session_cookie = auth["session_cookie"]
-
-    monitor = build_monitor_from_args(args, host, cache_dir)
-    monitor.session_cookie = session_cookie
-
-    def handle_signal(signum: int, frame: Any) -> None:
-        log("Stopping")
-        monitor.stop()
-
-    signal.signal(signal.SIGINT, handle_signal)
-    signal.signal(signal.SIGTERM, handle_signal)
-
-    monitor.run()
-    return 0
+        if snapshot:
+            data = load_json(expand(snapshot))
+            if not data:
+                raise ValueError(f"Could not read snapshot JSON: {snapshot}")
+            monitor.load_snapshot_data(data)
+            monitor.write_outputs()
+            log(f"Wrote {status} and {text}")
+            return 0
+        if mqtt is None:
+            raise ValueError("Install python3-paho-mqtt to connect to a GX device")
+        # Do not trust session or portal files in directories writable by other users.
+        info = cache_dir.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError(f"Choose a cache directory you own that others cannot write: {cache_dir}")
+        if settings["insecure"]:
+            log("Warning: GX TLS certificate verification is disabled")
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        else:
+            context = ssl.create_default_context(cafile=settings["ca_file"])
+        monitor.tls_context = context
+        monitor.session_cookie = ensure_session(
+            monitor.host, cache_dir / "auth.json", getattr(args, "reset_auth", False), context,
+        )["session_cookie"]
+        signal.signal(signal.SIGINT, lambda *_: monitor.stop())
+        signal.signal(signal.SIGTERM, lambda *_: monitor.stop())
+        monitor.run()
+        return 0
+    except (ValueError, FileNotFoundError, PermissionError) as exc:
+        print(f"{APP_NAME}: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError) as exc:
+        print(f"{APP_NAME}: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

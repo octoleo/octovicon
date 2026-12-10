@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ] && [ "${DPKG_ROOT:-/}" = / ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke --user daemon-reload
+fi

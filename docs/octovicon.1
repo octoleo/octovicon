@@ -1,0 +1,181 @@
+.TH OCTOVICON 1 "December 2026" "OctoViCon 3.0.0" "User Commands"
+.SH NAME
+octovicon \- monitor a Victron GX device for Conky and JSON dashboards
+.SH SYNOPSIS
+.B octovicon
+.RB [ \-h " | " \-\-help " | " \-\-version ]
+.br
+.B octovicon configure
+.RI [ options ]
+.br
+.B octovicon run
+.RI [ options ]
+.br
+.B octovicon
+.RB { start " | " stop " | " restart " | " status }
+.br
+.B octovicon
+.RB { enable " | " disable }
+.RB [ \-\-now ]
+.br
+.B octovicon logs
+.RB [ \-f " | " \-\-follow ]
+.SH DESCRIPTION
+OctoViCon authenticates to a Cerbo GX or compatible Venus OS device
+over HTTPS and receives telemetry through MQTT over a secure WebSocket.
+It writes dashboard JSON and plain key-value text for Conky.
+Raw MQTT diagnostics are optional.
+.PP
+Configure and operate the monitor in the account that will read the outputs.
+At first connection, run it in a terminal to enter the GX password.
+The user service can reuse the saved session.
+.SH COMMANDS
+.TP
+.B configure
+Save the supplied monitor settings in the current user's configuration file.
+Existing settings are retained unless overridden.
+Configure the GX host before the first live run.
+Restart an active service to apply changes.
+.TP
+.B run
+Monitor in the foreground.
+Command-line settings override saved settings for this run.
+Press Ctrl+C to stop.
+.TP
+.BR start ", " stop ", " restart ", " status
+Start, stop, restart, or display the status of the
+.B octovicon.service
+systemd user unit.
+.TP
+.BR enable ", " disable
+Enable or disable the user service at future logins.
+Add
+.B \-\-now
+to start or stop it immediately.
+.TP
+.B logs
+Show the user service's journal.
+With
+.B \-f
+or
+.BR \-\-follow ,
+continue showing new entries.
+.SH CONFIGURATION AND RUN OPTIONS
+The following options are available to both
+.B configure
+and
+.BR run .
+.TP
+.BI \-\-config " FILE"
+Select a configuration file. May appear before or after the subcommand.
+The packaged service uses the default per-user configuration.
+.TP
+.BI \-\-host " HOST"
+GX hostname or IP address, without a URL scheme, port, or path.
+The device must accept authenticated MQTT over WebSocket.
+.TP
+.BI \-\-cache\-dir " DIR"
+Set the directory for the private session, monitor state, and default outputs.
+Use a separate directory for each concurrently monitored device.
+.TP
+.BI \-\-output " FILE"
+Write dashboard JSON to this file. The default is
+.B status.json
+in the cache directory.
+.TP
+.BI \-\-text\-output " FILE"
+Write key-value text for Conky to this file. The default is
+.B conky.txt
+in the cache directory.
+.TP
+.BR \-\-raw\-output " [" FILE "], " \-\-no\-raw\-output
+Enable or disable raw diagnostic JSON. When enabled without a path, writes
+.B raw.json
+in the cache directory. Disabled by default. Review these files before
+sharing them. They may include identifiers, settings and LAN details.
+.TP
+.BI \-\-write\-interval " SECONDS"
+Interval between local writes. The default is one second.
+The minimum is 0.2 seconds.
+.TP
+.BR \-\-compact\-json ", " \-\-no\-compact\-json
+Enable compact JSON or use indented JSON.
+.TP
+.BR \-\-raw\-payloads ", " \-\-no\-raw\-payloads
+Include or omit the original MQTT payload objects in raw diagnostics.
+.TP
+.BR \-\-debug ", " \-\-no\-debug
+Enable or disable verbose MQTT diagnostics.
+.TP
+.BI \-\-ca\-file " FILE"
+Use a trusted PEM certificate file to verify the GX server.
+Use the hostname covered by the certificate.
+.TP
+.BR \-\-insecure ", " \-\-no\-insecure
+Disable or restore TLS certificate verification. Verification is enabled
+by default. Disabling it permits server impersonation and can expose the
+GX password and saved session. Prefer a trusted certificate.
+.SH FOREGROUND-ONLY OPTIONS
+.TP
+.BI \-\-load\-snapshot " FILE"
+Read a saved raw MQTT snapshot, write the dashboard outputs once and exit.
+Supports OctoViCon raw diagnostic JSON and snapshots containing
+.BR latest_values .
+No live device or credentials are required. Choose separate output paths
+when the live monitor is active.
+.TP
+.B \-\-reset\-auth
+Clear the saved session and authenticate again in a terminal.
+.SH FILES
+.TP
+.I ~/.config/octovicon/config.json
+Default configuration. The base directory follows
+.BR XDG_CONFIG_HOME .
+.TP
+.I ~/.cache/octovicon/
+Default cache directory. The base directory follows
+.BR XDG_CACHE_HOME .
+Contains the saved login
+.RB ( auth.json ),
+monitor state
+.RB ( state.json ),
+dashboard files and any requested default raw export.
+Protect the saved login as a credential.
+.TP
+.I /usr/lib/systemd/user/octovicon.service
+Packaged per-user systemd service.
+.SH EXAMPLES
+Configure a device, authenticate in the foreground, and stop the foreground
+process with Ctrl+C before starting the background service.
+.PP
+.nf
+octovicon configure \-\-host cerbo.local
+octovicon run
+octovicon enable \-\-now
+.fi
+.PP
+Choose another JSON output path and apply it to the running service.
+.PP
+.nf
+octovicon configure \-\-output "$HOME/.cache/octovicon/power.json"
+octovicon restart
+.fi
+.PP
+Use this expression in a Conky configuration with default cache paths.
+.PP
+.nf
+${execi 2 cat ~/.cache/octovicon/conky.txt}
+.fi
+.SH REMOVAL
+Run
+.B octovicon disable \-\-now
+in each account that enabled the service, then use
+.B sudo apt remove octovicon
+or
+.BR "sudo apt purge octovicon" .
+APT leaves personal configuration, session credentials, and output files in
+place. Each owner can remove those files separately.
+.SH SEE ALSO
+.BR conky (1),
+.BR journalctl (1),
+.BR systemctl (1)
