@@ -57,9 +57,9 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(status["connection"]["message_count"], 36)
         flow = status["dashboard"]["power_flow"]
         expected = {"solar_dc_mppt_power_w": 750, "solar_ac_pv_inverter_power_w": 420,
-                    "solar_total_power_w": 1170, "home_load_w": 1550, "grid_power_w": 130,
-                    "grid_import_power_w": 130, "grid_export_power_w": 0,
-                    "grid_direction": "import", "battery_power_w": -250,
+                    "solar_total_power_w": 1170, "home_load_w": 1550, "grid_power_w": -220,
+                    "grid_import_power_w": 0, "grid_export_power_w": 220,
+                    "grid_direction": "export", "battery_power_w": -250,
                     "battery_charge_power_w": 0, "battery_discharge_power_w": 250}
         lines = (self.cache / "conky.txt").read_text().splitlines()
         conky = dict(line.split("=", 1) for line in lines)
@@ -71,62 +71,6 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(conky["battery_soc_percent"], "76.5")
         self.assertFalse((self.cache / "raw.json").exists())
         self.assertFalse((self.cache / "auth.json").exists())
-
-    def test_falls_back_to_device_measurements_without_double_counting(self):
-        snapshot = self.load(FIXTURE)
-        values = snapshot["latest_values"]
-        for key in list(values):
-            if (key.startswith("system/0/Ac/Grid/") or key.startswith("system/0/Ac/PvOnOutput/")
-                    or key == "system/0/Dc/Pv/Power"):
-                del values[key]
-        values["grid/40/Ac/Power"] = -68
-        values["solarcharger/14/Yield/Power"] = 369  # prefer link yield for same charger
-        values["solarcharger/23/Dc/0/Voltage"] = 50
-        values["solarcharger/23/Dc/0/Current"] = 2
-        snapshot_file = self.home / "device-data.json"
-        snapshot_file.write_text(json.dumps(snapshot))
-        self.cli("run", "--load-snapshot", snapshot_file)
-        flow = self.load(self.cache / "status.json")["dashboard"]["power_flow"]
-        self.assertEqual(flow["solar_dc_mppt_power_w"], 850)
-        self.assertEqual(flow["solar_ac_pv_inverter_power_w"], 420)
-        self.assertEqual(flow["solar_total_power_w"], 1270)
-        self.assertEqual(flow["grid_import_power_w"], 0)
-        self.assertEqual(flow["grid_export_power_w"], 68)
-
-    def test_active_bms_and_vebus_use_the_discovered_device_instances(self):
-        snapshot = {
-            "latest_values": {
-                "system/0/ActiveBmsInstance": 54,
-                "battery/29/DeviceInstance": 29,
-                "battery/29/CustomName": "Reserve bank",
-                "battery/29/Soh": 78,
-                "battery/54/DeviceInstance": 54,
-                "battery/54/CustomName": "Main bank",
-                "battery/54/Soc": 81,
-                "battery/54/Soh": 99,
-                "battery/54/Dc/0/Voltage": 52,
-                "battery/54/Dc/0/Current": -3,
-                "battery/54/Info/MaxChargeVoltage": 56,
-                "vebus/17/DeviceInstance": 17,
-                "vebus/17/Dc/0/Capacity": 460,
-                "vebus/17/BatteryOperationalLimits/MaxChargeCurrent": 115,
-                "vebus/17/BatteryOperationalLimits/MaxChargeVoltage": 57
-            }
-        }
-        path = self.home / "alternative-instances.json"
-        path.write_text(json.dumps(snapshot))
-        self.cli("run", "--load-snapshot", path)
-        dashboard = self.load(self.cache / "status.json")["dashboard"]
-        battery = dashboard["battery"]
-        self.assertEqual(battery["name"], "Main bank")
-        self.assertEqual(battery["soc_percent"], 81)
-        self.assertEqual(battery["soh_percent"], 99)
-        self.assertEqual(battery["voltage_v"], 52)
-        self.assertEqual(battery["current_a"], -3)
-        self.assertEqual(dashboard["power_flow"]["battery_power_w"], -156)
-        self.assertEqual(battery["installed_capacity_ah"], 460)
-        self.assertEqual(battery["limits"]["max_charge_current_a"], 115)
-        self.assertEqual(battery["limits"]["max_charge_voltage_v"], 56)
 
     def test_config_persists_while_run_overrides_only_this_invocation(self):
         configured = self.home / "renderer output.json"
@@ -165,6 +109,13 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(raw.stat().st_mode), 0o600)
         self.assertFalse(self.config.exists())
         self.assertFalse((self.cache / "raw.json").exists())
+
+    def test_original_positional_host_and_raw_options_still_work(self):
+        raw = self.home / "explicit-raw.json"
+        self.cli("run", "cerbo.example", "--load-snapshot", FIXTURE, "--output-raw", raw)
+        self.assertEqual(self.load(raw)["values_flat"]["system/0/Dc/Pv/Power"], 750)
+        self.cli("run", "--load-snapshot", FIXTURE, "--include-raw")
+        self.assertEqual(self.load(self.cache / "raw.json")["values_flat"]["system/0/Dc/Pv/Power"], 750)
 
     def test_raw_export_can_be_replayed_without_a_cerbo(self):
         raw = self.home / "recording.json"

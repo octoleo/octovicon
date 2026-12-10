@@ -1,4 +1,4 @@
-.TH OCTOVICON 1 "December 2026" "OctoViCon 3.0.0" "User Commands"
+.TH OCTOVICON 1 "December 2026" "OctoViCon 3.0.1" "User Commands"
 .SH NAME
 octovicon \- monitor a Victron GX device for Conky and JSON dashboards
 .SH SYNOPSIS
@@ -9,6 +9,7 @@ octovicon \- monitor a Victron GX device for Conky and JSON dashboards
 .RI [ options ]
 .br
 .B octovicon run
+.RI [ HOST ]
 .RI [ options ]
 .br
 .B octovicon
@@ -38,9 +39,13 @@ Configure the GX host before the first live run.
 Restart an active service to apply changes.
 .TP
 .B run
-Monitor in the foreground.
+Monitor in the foreground. Supply an optional positional
+.I HOST
+or use
+.BR \-\-host .
 Command-line settings override saved settings for this run.
-Press Ctrl+C to stop.
+Continuous monitoring is the default. Read the files at the output paths it
+reports. Press Ctrl+C to stop before enabling the service.
 .TP
 .BR start ", " stop ", " restart ", " status
 Start, stop, restart, or display the status of the
@@ -112,10 +117,30 @@ Use a trusted PEM certificate file to verify the GX server.
 Use the hostname covered by the certificate.
 .TP
 .BR \-\-insecure ", " \-\-no\-insecure
-Disable or restore TLS certificate verification. Verification is enabled
-by default. Disabling it permits server impersonation and can expose the
-GX password and saved session. Prefer a trusted certificate.
+Disable or restore certificate verification for an unpinned device. With
+.B configure
+the choice is saved for all subsequent runs and the user service.
+With
+.B run
+it overrides the configured setting for one invocation.
+A disabled check can expose the password or session to an impersonator.
+An existing certificate pin cannot be bypassed by this option.
 .SH FOREGROUND-ONLY OPTIONS
+.TP
+.BR \-\-output\-raw " [" FILE "]"
+Synonym for
+.BR \-\-raw\-output .
+.TP
+.B \-\-include\-raw
+Enable raw diagnostics at the default location,
+.B raw.json
+in the cache directory.
+.TP
+.B \-\-trust\-new\-certificate
+Permit interactive replacement of a changed local GX certificate.
+Compare the new SHA-256 fingerprint through a trusted channel before
+approving. Without explicit approval, a changed pin stops the connection
+before the monitor sends any credentials.
 .TP
 .BI \-\-load\-snapshot " FILE"
 Read a saved raw MQTT snapshot, write the dashboard outputs once and exit.
@@ -126,11 +151,28 @@ when the live monitor is active.
 .TP
 .B \-\-reset\-auth
 Clear the saved session and authenticate again in a terminal.
+.SH CERTIFICATE TRUST
+By default, public hosts require a certificate and hostname trusted by the system or
+the CA supplied with
+.BR \-\-ca\-file .
+With verification enabled, a device with a self-signed certificate can be
+approved when its hostname resolves only to private, loopback or link-local
+addresses. The first foreground run
+shows its SHA-256 fingerprint and asks for approval before sending a
+password or session. Check the fingerprint through a trusted channel
+and type
+.B yes
+only if it matches. A background service cannot approve certificates.
+The saved pin is checked by both the foreground monitor and user service.
+Renew an expired device certificate before replacing the pin.
 .SH FILES
 .TP
 .I ~/.config/octovicon/config.json
 Default configuration. The base directory follows
 .BR XDG_CONFIG_HOME .
+.TP
+.I ~/.config/octovicon/trusted-certificates/
+Stores private per-host SHA-256 certificate pins under the XDG configuration directory.
 .TP
 .I ~/.cache/octovicon/
 Default cache directory. The base directory follows
@@ -145,8 +187,9 @@ Protect the saved login as a credential.
 .I /usr/lib/systemd/user/octovicon.service
 Packaged per-user systemd service.
 .SH EXAMPLES
-Configure a device, authenticate in the foreground, and stop the foreground
-process with Ctrl+C before starting the background service.
+Configure a device, authenticate in the foreground, then press Ctrl+C
+after readings appear in the output files. Enable the user service to keep
+monitoring in the background.
 .PP
 .nf
 octovicon configure \-\-host cerbo.local

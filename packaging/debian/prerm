@@ -4,3 +4,11 @@ set -e
 if [ "$1" = remove ] && [ "${DPKG_ROOT:-/}" = / ] && [ -d /run/systemd/system ]; then
     deb-systemd-invoke --user stop octovicon.service
 fi
+# Clean only bytecode for our private modules, including caches from a root run.
+# An offline root must never remove files on the host.
+case "$1" in
+    remove|upgrade|deconfigure)
+        lib=${DPKG_ROOT:-}/usr/lib/octovicon
+        py3clean "$lib/octovicon.py" "$lib/octovicon_tls.py"
+        ;;
+esac
