@@ -1,0 +1,31 @@
+{
+  "host": "cerbo.example",
+  "portal_id": "test-gx",
+  "message_count": 36,
+  "latest_values": {
+    "system/0/Connected": 1,
+    "system/0/SystemState/State": 9,
+    "system/0/Ac/ActiveIn/Source": 1,
+    "system/0/Ac/Grid/L1/Power": -220,
+    "system/0/Ac/Grid/L2/Power": 270,
+    "system/0/Ac/Grid/L3/Power": 80,
+    "system/0/Ac/Consumption/L1/Power": 800,
+    "system/0/Ac/Consumption/L2/Power": 450,
+    "system/0/Ac/Consumption/L3/Power": 300,
+    "system/0/Ac/PvOnOutput/L1/Power": 420,
+    "system/0/Dc/Pv/Power": 750,
+    "system/0/Dc/Battery/Soc": 76.5,
+    "system/0/Dc/Battery/Power": -250,
+    "system/0/Dc/Battery/Voltage": 50,
+    "system/0/Dc/Battery/Current": -5,
+    "solarcharger/11/Yield/Power": 380,
+    "solarcharger/14/Link/Yield/Power": 370,
+    "pvinverter/32/Ac/Power": 420,
+    "grid/40/Ac/Power": 130,
+    "platform/0/Serial": "synthetic-fixture"
+  },
+  "latest_payloads": {
+    "system/0/Dc/Battery/Soc": {"value": 76.5, "text": "76.5 %"}
+  },
+  "last_seen": {"system/0/Dc/Battery/Soc": "2026-01-01T12:34:56+00:00"}
+}

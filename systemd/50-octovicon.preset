@@ -1,0 +1,2 @@
+# A GX host and a login are configured separately by each user.
+disable octovicon.service

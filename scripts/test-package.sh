@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Destructive integration test for a clean, disposable, booted Ubuntu VM.
+# Exercises the release .deb, a real user manager, and both APT removal modes.
+set -Eeuo pipefail
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+[[ $# == 1 && $EUID == 0 ]] || die "Usage: sudo $0 path/to/octovicon.deb"
+[[ $(cat /proc/1/comm) == systemd ]] || die "This test requires a booted systemd VM"
+deb=$(realpath "$1")
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+[[ $(dpkg-deb -f "$deb" Package) == octovicon && $(dpkg-deb -f "$deb" Architecture) == all ]] || die 'Unexpected package'
+version=$(dpkg-deb -f "$deb" Version)
+[[ $version == "$(<VERSION)" ]] || die 'Unexpected release version'
+[[ -z $(dpkg-query -W -f='${db:Status-Abbrev}' octovicon 2>/dev/null) ]] || die 'Test requires a clean VM'
+user=octovicon-test
+home=/home/$user
+[[ ! -e $home ]] && ! id "$user" >/dev/null 2>&1 || die "Test account $user already exists"
+work=$(mktemp -d)
+export DEBIAN_FRONTEND=noninteractive
+useradd -m -s /bin/bash "$user"
+uid=$(id -u "$user")
+as_user() {
+    runuser -u "$user" -- env HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+        XDG_CONFIG_HOME="$home/.config" XDG_CACHE_HOME="$home/.cache" XDG_STATE_HOME="$home/.local/state" "$@"
+}
+ctl() { as_user systemctl --user "$@"; }
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    if (( rc )); then journalctl -b --no-pager "_UID=$uid" -n 100; fi
+    apt-get -qy purge octovicon >/dev/null 2>&1
+    loginctl disable-linger "$user"
+    loginctl terminate-user "$user"
+    systemctl stop "user@$uid.service"
+    userdel -r "$user"
+    rm -rf -- "$work"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'echo "Package lifecycle test failed at line $LINENO" >&2' ERR
+
+loginctl enable-linger "$user"
+systemctl start "user@$uid.service"
+for ((i=0; i<50; i++)); do ctl show-environment >/dev/null 2>&1 && break; sleep 0.2; done
+ctl set-environment HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" XDG_CONFIG_HOME="$home/.config" \
+    XDG_CACHE_HOME="$home/.cache" XDG_STATE_HOME="$home/.local/state" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+
+# Stage locally so the _apt user can read an artifact from any checkout.
+chmod 0755 "$work"
+install -m0644 -- "$deb" "$work/release.deb"
+apt-get -qy install "$work/release.deb" bash-completion man-db
+[[ $(dpkg-query -W -f='${Version}' octovicon) == "$version" ]]
+[[ $(as_user sh -c 'command -v octovicon') == /usr/bin/octovicon ]]
+[[ $(as_user octovicon --version) == "OctoViCon $version" ]]
+as_user octovicon -h > "$work/help"
+grep -Fq configure "$work/help"
+as_user env MANPAGER=cat MANWIDTH=100 man octovicon > "$work/man"
+grep -Fq configure "$work/man"
+as_user bash --noprofile --norc -s <<'BASH'
+cd "$HOME" || exit 1
+source /usr/share/bash-completion/bash_completion || exit 1
+spec=$(complete -p -D) || exit 1
+[[ $spec =~ -F[[:space:]]+([^[:space:]]+) ]] || exit 1
+"${BASH_REMATCH[1]}" octovicon || :
+spec=$(complete -p octovicon) || exit 1
+[[ $spec =~ -F[[:space:]]+([^[:space:]]+) ]] || exit 1
+handler=${BASH_REMATCH[1]}
+COMP_WORDS=(octovicon conf)
+COMP_CWORD=1
+COMP_LINE='octovicon conf'
+COMP_POINT=${#COMP_LINE}
+COMPREPLY=()
+"$handler" octovicon conf octovicon
+[[ " ${COMPREPLY[*]} " == *' configure '* ]]
+BASH
+
+unit=octovicon.service
+[[ $(realpath "$(ctl show -p FragmentPath --value "$unit")") == "/usr/lib/systemd/user/$unit" ]]
+[[ $(ctl is-enabled "$unit" || :) == disabled ]]
+[[ $(ctl is-active "$unit" || :) == inactive ]]
+[[ ! -e $home/.config/octovicon && ! -e $home/.cache/octovicon ]]
+# Exercise the distributed ExecStart and missing-config behavior before adding
+# the offline snapshot. A service must never wait for a password prompt here.
+ctl start "$unit" || :
+for ((i=0; i<50; i++)); do [[ $(ctl is-failed "$unit" || :) == failed ]] && break; sleep 0.2; done
+[[ $(ctl show -p ExecMainStatus --value "$unit") == 2 ]]
+[[ $(ctl show -p NRestarts --value "$unit") == 0 ]]
+ctl reset-failed "$unit"
+
+as_user octovicon configure --host cerbo.local
+# Run a snapshot through the installed monitor under systemd, holding the
+# successful unit active so that removal can exercise the stop operation.
+install -o "$user" -m0600 tests/fixtures/cerbo-snapshot.json "$home/cerbo.json"
+dropdir=$home/.config/systemd/user/$unit.d
+as_user mkdir -p "$dropdir"
+as_user tee "$dropdir/offline-test.conf" >/dev/null <<'UNIT'
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=
+ExecStart=/usr/bin/octovicon run --load-snapshot %h/cerbo.json
+UNIT
+ctl daemon-reload
+as_user octovicon enable --now
+ctl is-enabled --quiet "$unit"
+ctl is-active --quiet "$unit"
+[[ -s $home/.cache/octovicon/status.json && -s $home/.cache/octovicon/conky.txt ]]
+as_user python3 -m json.tool "$home/.cache/octovicon/status.json" >/dev/null
+as_user octovicon disable --now
+[[ $(ctl is-enabled "$unit" || :) == disabled ]]
+[[ $(ctl is-active "$unit" || :) == inactive ]]
+as_user octovicon start
+ctl is-active --quiet "$unit"
+# The drop-in has served its purpose. Keep the currently active service for
+# prerm, but don't leave a user unit definition around after the package goes.
+as_user rm -f -- "$dropdir/offline-test.conf"
+apt-get -qy remove octovicon
+[[ ! -e /usr/bin/octovicon && ! -e /usr/lib/octovicon/octovicon.py ]]
+[[ ! -e /usr/lib/systemd/user/$unit && ! -e /usr/lib/systemd/user-preset/50-octovicon.preset ]]
+[[ ! -e /usr/share/man/man1/octovicon.1.gz && ! -e /usr/share/bash-completion/completions/octovicon ]]
+if ctl is-active --quiet "$unit"; then die 'Removal left the user service active'; fi
+apt-get -qy purge octovicon
+[[ -d $home/.config/octovicon && -s $home/.cache/octovicon/status.json ]]
+printf 'Package lifecycle passed for OctoViCon %s.\n' "$version"

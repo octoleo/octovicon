@@ -1,0 +1,141 @@
+name: Publish OctoViCon
+
+on:
+  push:
+    branches: [master]
+    paths: [VERSION]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: octovicon-publication
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    if: github.repository == 'octoleo/octovicon' && github.ref == 'refs/heads/master'
+    uses: ./.github/workflows/tests.yml
+
+  publish:
+    name: Publish the tested package to Noble and Resolute
+    needs: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: vdm-packages
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deb-universal
+          path: release
+      - name: Check the release version and tag
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(<VERSION)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag=v$version
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
+              jq -r --arg exact "refs/tags/$tag" '.[] | select(.ref == $exact) | .ref')
+          if [[ -n $ref ]]; then
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Upload and compare the anonymous package downloads
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+          VDM_PACKAGES_USER: ${{ vars.VDM_PACKAGES_USER }}
+          VDM_PACKAGES_TOKEN: ${{ secrets.VDM_PACKAGES_TOKEN }}
+        run: bash scripts/publish-vdm-deb.sh "$VERSION" "release/octovicon_${VERSION}_all.deb"
+      - name: Attest the tested package served by both suites
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: 'release/*.deb'
+          create-storage-record: false
+      - name: Verify build provenance for this workflow and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify release/*.deb --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_WORKFLOW_REF%@*}" --source-ref "$GITHUB_REF" \
+            --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+
+  install:
+    name: Install from the signed feed on Ubuntu ${{ matrix.ubuntu }}
+    needs: publish
+    runs-on: ubuntu-${{ matrix.ubuntu }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['24.04', '26.04']
+    env:
+      VERSION: ${{ needs.publish.outputs.version }}
+      VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deb-universal
+          path: candidate
+      - name: Verify APT download, install and purge
+        run: |
+          sudo env VDM_PACKAGES_URL="$VDM_PACKAGES_URL" bash scripts/configure-vdm-apt.sh
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          mkdir downloaded
+          (cd downloaded && apt-get download "octovicon=$VERSION")
+          cmp candidate/*.deb downloaded/*.deb
+          test "$(LC_ALL=C apt-cache policy octovicon | awk '$1 == "Candidate:" {print $2}')" = "$VERSION"
+          sudo apt-get install -y octovicon
+          test "$(dpkg-query -W -f='${Version}' octovicon)" = "$VERSION"
+          test "$(command -v octovicon)" = /usr/bin/octovicon
+          octovicon --version
+          sudo apt-get purge -y octovicon
+          test ! -e /usr/bin/octovicon
+
+  release:
+    name: Release the verified package on GitHub
+    needs: [publish, install]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.publish.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deb-universal
+          path: release
+      - name: Create the release on the tested commit
+        working-directory: release
+        run: |
+          tag=v$VERSION
+          name=octovicon_${VERSION}_all.deb
+          sha256sum "$name" > SHA256SUMS
+          if gh release view "$tag" >/dev/null 2>&1; then
+            test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+            gh release download "$tag" --dir already --pattern "$name" --pattern SHA256SUMS
+            cmp "$name" "already/$name"
+            cmp SHA256SUMS already/SHA256SUMS
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "OctoViCon $VERSION" \
+              --notes 'Install with `sudo apt install octovicon` from the signed OctoLeo APT feed on Ubuntu 24.04 Noble and 26.04 Resolute.' \
+              "$name" SHA256SUMS
+          fi

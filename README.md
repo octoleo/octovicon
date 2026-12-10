@@ -1,303 +1,173 @@
-# Conky Victron Dashboard
+# OctoViCon
 
-Conky Victron Dashboard is a small Python monitor for a Victron Venus OS / GX device. It connects to the GX device through HTTPS-authenticated MQTT over WebSocket and writes dashboard-ready files for Conky or any other local renderer.
+OctoViCon reads live telemetry from a Victron Cerbo GX or another compatible
+Venus OS device and writes two local files. Conky can read the key-value pairs
+in `conky.txt`. Other applications can read the same measurements and more
+detail in `status.json`. The monitor authenticates over HTTPS and subscribes
+to MQTT updates over a secure WebSocket. Conky is optional.
 
-Normal output is intentionally clean:
+## Install on Ubuntu
 
-```text
-~/.cache/victron/status.json
-~/.cache/victron/conky.txt
-```
+Use the [OctoLeo APT feed](https://get.vastdevelopmentmethod.com/octoleo/-/packages)
+for your Ubuntu release.
 
-Raw diagnostics are optional and separate:
+| Ubuntu | APT suite | Component |
+| --- | --- | --- |
+| 24.04 LTS | `noble` | `main` |
+| 26.04 LTS | `resolute` | `main` |
 
-```text
-~/.cache/victron/raw.json
-```
-
-The raw file is only written when the Python monitor is started with `--raw-output`.
-
-## Repository layout
-
-Recommended layout:
-
-```text
-.
-├── README.md
-├── install.sh
-├── src/
-│   └── conky.py
-└── systemd/
-    └── victron-conky-data.service
-```
-
-The installer accepts the Python source from any of these locations:
-
-```text
-src/conky.py
-source/conky.py
-conky.py
-```
-
-It installs the runtime copy to:
-
-```text
-~/.config/victron/conky.py
-```
-
-The systemd user service is installed to:
-
-```text
-~/.config/systemd/user/victron-conky-data.service
-```
-
-## Requirements
-
-Install the Python MQTT dependency:
+If this machine already receives OctoVault or OctoSerat from that feed, go
+straight to the install command. On a new machine, follow the
+[OctoLeo repository setup guide](https://get.vastdevelopmentmethod.com/assets/install.html?owner=octoleo)
+for your suite. Use its `Signed-By` keyring and verify the
+[full signing-key fingerprint](.github/vdm-apt-fingerprint),
+`D7AACCAC6EDB97EF1906EB46248D29AAC16BBD7F`. From a trusted checkout,
+`sudo bash scripts/configure-vdm-apt.sh` sets up the source and checks the
+fingerprint.
 
 ```bash
 sudo apt update
-sudo apt install -y python3-paho-mqtt
+sudo apt install octovicon
+octovicon --version
 ```
 
-The monitor runs as a user service, not as root. It writes into the current user's home directory.
+APT installs the command, Python MQTT dependency, systemd user unit,
+`man octovicon`, and Bash completion. Each user configures and starts their
+own monitor.
 
-## Install
+## First connection
 
-From the repository root:
+In your normal user session, configure the GX hostname or IP address and run
+the monitor once in the foreground. The device must be reachable and allow
+authenticated MQTT over WebSocket.
 
 ```bash
-chmod +x install.sh
-./install.sh install --host 192.168.30.5
+octovicon configure --host cerbo.local
+octovicon run
 ```
 
-You can use a hostname instead of an IP address:
+Use the hostname covered by the device's TLS certificate. If the device uses
+a private certificate authority, obtain its PEM certificate through a trusted
+channel and add `--ca-file` with its path to the configure command. The first
+run prompts for the GX password and saves a private session for subsequent
+runs. Once you see fresh readings, press Ctrl+C, then start the user service.
 
 ```bash
-./install.sh install --host cerbo.local
+octovicon enable --now
+octovicon status
 ```
 
-The installer does not start the service. It only:
+| Task | Command |
+| --- | --- |
+| Start or stop monitoring for this session | `octovicon start` or `octovicon stop` |
+| Apply saved settings to a running service | `octovicon restart` |
+| Follow service logs | `octovicon logs --follow` |
+| Stop now and turn off automatic startup | `octovicon disable --now` |
+| See commands or options | `octovicon -h`, `octovicon configure -h`, `man octovicon` |
 
-1. Copies `src/conky.py` into `~/.config/victron/conky.py`.
-2. Writes `~/.config/victron/victron.env` with the configured GX host.
-3. Writes the user systemd unit into `~/.config/systemd/user/`.
-4. Runs `systemctl --user daemon-reload` when the user systemd bus is available.
+If the saved session expires, stop the service, run `octovicon run --reset-auth`
+in a terminal, then press Ctrl+C and start the service again. Run service
+commands as the account that owns the configuration.
 
-To install and enable the service for future user-session starts, without starting it now:
+## Use the readings
 
-```bash
-./install.sh install --host 192.168.30.5 --enable
-```
-
-## Configure or change the GX host
-
-The GX host is stored in:
+With default output paths, add this expression to your Conky text to display
+the dashboard fields. Adjust the path if you set `XDG_CACHE_HOME` or choose a
+custom `--text-output`.
 
 ```text
-~/.config/victron/victron.env
+${execi 2 cat ~/.cache/octovicon/conky.txt}
 ```
 
-Update it with:
+For a single measurement, read `dashboard.power_flow.solar_total_power_w` in
+`status.json`. For example, with `jq` installed, this prints solar power in
+watts and battery charge in percent.
 
 ```bash
-./install.sh configure --host 192.168.30.5
+jq '{solar_w: .dashboard.power_flow.solar_total_power_w, battery_percent: .dashboard.battery.soc_percent}' \
+  "${XDG_CACHE_HOME:-$HOME/.cache}/octovicon/status.json"
 ```
 
-The host must be only the IP address or hostname. Do not include `https://`, a path, or a port.
+Consumers can use `timestamp_utc` and `connection.connected` to decide whether
+a reading is current. The monitor replaces each output file atomically.
 
-## First authentication
+## Configure output or replay a snapshot
 
-The Python monitor asks for the normal GX password the first time it runs. A systemd service cannot reliably answer that password prompt, so authenticate once in the foreground:
+`octovicon configure` saves the settings you supply and keeps the remaining
+settings. The same options on `octovicon run` apply only to that invocation.
+The following commands save a two-second write interval and change the JSON path.
 
 ```bash
-./install.sh run
+octovicon configure --write-interval 2 --output "$HOME/.cache/octovicon/power.json"
+octovicon restart
 ```
 
-After the password is accepted and data starts writing, press `Ctrl+C` to stop the foreground run.
+Use `--config FILE` with `configure` or `run` for another profile. The
+packaged service uses the default configuration. If two devices are monitored
+concurrently, give each its own cache directory and output paths.
 
-The saved Venus session is stored in:
-
-```text
-~/.cache/victron/auth.json
-```
-
-That file is private to your user and is written with restrictive permissions. The service reuses it on later starts.
-
-To force a new login later:
+Raw diagnostics are opt-in. They can contain serial numbers, network details
+and device settings. Inspect them before sharing. To capture a snapshot in
+the default cache directory and replay it without a device, first stop any
+running service, then run the following commands. Press Ctrl+C after readings
+appear in the first run.
 
 ```bash
-~/.config/victron/conky.py --host 192.168.30.5 --reset-auth
+octovicon run --raw-output
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/octovicon"
+octovicon run --load-snapshot "$cache/raw.json" --cache-dir "$cache/replay" \
+  --output "$cache/replay/status.json" --text-output "$cache/replay/conky.txt" --no-raw-output
 ```
 
-## Start, stop, enable, and status
+## Files and removal
 
-Start the service explicitly:
+| Purpose | Default per-user location |
+| --- | --- |
+| Monitor settings | `~/.config/octovicon/config.json` |
+| JSON and Conky outputs | `~/.cache/octovicon/status.json`, `~/.cache/octovicon/conky.txt` |
+| Saved GX session and monitor state | `~/.cache/octovicon/auth.json`, `~/.cache/octovicon/state.json` |
+| Optional raw diagnostics | `~/.cache/octovicon/raw.json` |
+
+`XDG_CONFIG_HOME` and `XDG_CACHE_HOME` override the respective base directories.
+Treat the saved session as a credential.
+
+Each account that enabled the service can disable it before an administrator
+removes the package.
 
 ```bash
-./install.sh start
+octovicon disable --now
+sudo apt remove octovicon
 ```
 
-Enable the service for future user-session starts:
+Use `sudo apt purge octovicon` to purge package-managed configuration.
+Both APT operations leave per-user settings, credentials and output files in
+place. To erase your own data, remove the OctoViCon configuration and cache
+directories and any custom output files you chose. Keep the shared APT source
+if you use other OctoLeo packages.
+
+## Build and test from source
+
+From the repository root, build the architecture-independent Debian package
+with `dpkg-deb` and run the tests with Ubuntu's Python and Paho MQTT library.
 
 ```bash
-./install.sh enable
+sudo apt install dpkg-dev python3-paho-mqtt openssl
+bash scripts/build-deb.sh
+/usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-Stop it:
+The sample below runs the packaged command against the repository's fixture
+without a GX device or saved login. With default settings it prints
+`solar_total_power_w=1170`.
 
 ```bash
-./install.sh stop
+preview=$(mktemp -d)
+octovicon run --config "$preview/config.json" --cache-dir "$preview" \
+  --load-snapshot tests/fixtures/cerbo-snapshot.json
+grep '^solar_total_power_w=' "$preview/conky.txt"
 ```
 
-Restart it:
-
-```bash
-./install.sh restart
-```
-
-Check everything:
-
-```bash
-./install.sh status
-```
-
-Follow logs:
-
-```bash
-./install.sh logs
-```
-
-## Conky usage
-
-Use the generated key-value file from Conky:
-
-```text
-${execi 2 cat ~/.cache/victron/conky.txt}
-```
-
-The Python monitor writes `conky.txt` atomically so Conky does not read a half-written file.
-
-## Dashboard JSON
-
-The main structured dashboard file is:
-
-```text
-~/.cache/victron/status.json
-```
-
-It contains a clean dashboard contract under `dashboard`, including combined values such as:
-
-```text
-solar_total_power_w
-solar_dc_mppt_power_w
-solar_ac_pv_inverter_power_w
-home_load_w
-grid_power_w
-grid_import_power_w
-grid_export_power_w
-battery_power_w
-battery_charge_power_w
-battery_discharge_power_w
-inverter_charger_power_w
-```
-
-The goal of `status.json` is to expose values that are directly useful for a dashboard without flooding the consumer with every raw MQTT path.
-
-## Raw diagnostics
-
-For deep inspection, run the monitor manually with raw output:
-
-```bash
-~/.config/victron/conky.py --host 192.168.30.5 --raw-output
-```
-
-That writes:
-
-```text
-~/.cache/victron/raw.json
-```
-
-Or choose a custom raw path:
-
-```bash
-~/.config/victron/conky.py --host 192.168.30.5 --raw-output ~/.cache/victron/debug/raw.json
-```
-
-Raw output can include serial numbers, LAN details, device metadata, settings, and other sensitive values. Do not publish it without reviewing it.
-
-## Offline snapshot test
-
-If you captured a raw MQTT snapshot, you can build outputs without connecting to the GX device:
-
-```bash
-~/.config/victron/conky.py \
-  --load-snapshot ~/.cache/victron/raw_mqtt_snapshot.json \
-  --output ~/.cache/victron/status.json \
-  --text-output ~/.cache/victron/conky.txt
-```
-
-With raw output:
-
-```bash
-~/.config/victron/conky.py \
-  --load-snapshot ~/.cache/victron/raw_mqtt_snapshot.json \
-  --output ~/.cache/victron/status.json \
-  --text-output ~/.cache/victron/conky.txt \
-  --raw-output ~/.cache/victron/raw.json
-```
-
-## Uninstall
-
-Remove the service and installed runtime files, but keep cache/output/auth files:
-
-```bash
-./install.sh uninstall
-```
-
-This keeps:
-
-```text
-~/.cache/victron
-```
-
-## Purge
-
-Remove the service, installed runtime, config, cache, saved auth, state, and generated outputs:
-
-```bash
-./install.sh purge
-```
-
-This removes:
-
-```text
-~/.config/victron
-~/.cache/victron
-```
-
-## Troubleshooting
-
-Check dependencies:
-
-```bash
-./install.sh check
-```
-
-If `systemctl --user` fails over SSH, the user systemd bus may not be available. Either run the command inside the desktop user's session or enable lingering:
-
-```bash
-sudo loginctl enable-linger "$USER"
-```
-
-If the service starts but no fresh output appears, check logs:
-
-```bash
-./install.sh logs
-```
-
-If authentication expired, refresh it in the foreground:
-
-```bash
-~/.config/victron/conky.py --host 192.168.30.5 --reset-auth
-```
+Release CI tests the same package on both Ubuntu releases, then downloads
+and installs it from the signed feed on each. The
+[GitHub release](https://github.com/octoleo/octovicon/releases) includes the
+package and its SHA-256 checksum.

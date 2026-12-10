@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+# Make the unit visible to existing user sessions without starting it.
+if [ "$1" = configure ] && [ "${DPKG_ROOT:-/}" = / ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke --user daemon-reload
+fi
