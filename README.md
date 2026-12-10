@@ -37,20 +37,32 @@ own monitor.
 
 ## First connection
 
-In your normal user session, configure the GX hostname or IP address and run
-the monitor once in the foreground. The device must be reachable and allow
-authenticated MQTT over WebSocket.
+Run the following in your normal user session. Use your Cerbo's hostname or
+IP address in place of `cerbo.local`. The GX device must allow authenticated
+MQTT over WebSocket.
 
 ```bash
 octovicon configure --host cerbo.local
 octovicon run
 ```
 
-Use the hostname covered by the device's TLS certificate. If the device uses
-a private certificate authority, obtain its PEM certificate through a trusted
-channel and add `--ca-file` with its path to the configure command. The first
-run prompts for the GX password and saves a private session for subsequent
-runs. Once you see fresh readings, press Ctrl+C, then start the user service.
+With default settings, a local GX with a self-signed certificate requires
+first-use approval. OctoViCon shows its SHA-256 fingerprint before asking for the GX password. Compare it with a fingerprint
+obtained from the device or its administrator through a trusted channel.
+Type `yes` only if they match. The user service reuses the saved fingerprint
+but cannot approve a new one.
+
+Enter the GX password when prompted. OctoViCon saves a private session
+and continues writing telemetry. The terminal reports where `status.json`
+and `conky.txt` are written. With default paths, read the latest values in
+another terminal.
+
+```bash
+head -n 20 "${XDG_CACHE_HOME:-$HOME/.cache}/octovicon/conky.txt"
+```
+
+Once readings appear, press Ctrl+C in the monitor terminal and let the user
+service take over.
 
 ```bash
 octovicon enable --now
@@ -65,9 +77,38 @@ octovicon status
 | Stop now and turn off automatic startup | `octovicon disable --now` |
 | See commands or options | `octovicon -h`, `octovicon configure -h`, `man octovicon` |
 
-If the saved session expires, stop the service, run `octovicon run --reset-auth`
-in a terminal, then press Ctrl+C and start the service again. Run service
-commands as the account that owns the configuration.
+If the saved session expires, stop the service, run
+`octovicon run --reset-auth` in a terminal, then press Ctrl+C and start the
+service again. Run service commands as the account that owns the configuration.
+
+## Connection troubleshooting
+
+**The certificate changed.** OctoViCon stops before sending a password or
+saved session to a server with a different pinned certificate. If your GX
+certificate was replaced, verify the new SHA-256 fingerprint independently,
+then run `octovicon run --trust-new-certificate` in a terminal to
+approve it. If you cannot account for the change, leave the pin in place.
+Renew an expired device certificate on the GX before accepting it.
+
+**The GX uses a public address or private CA.** By default, OctoViCon checks
+the certificate and hostname for public destinations. For a private CA, use
+`--ca-file` with the path to its trusted PEM file when configuring the host.
+Fingerprint approval is available only when the hostname resolves entirely
+to private, loopback or link-local addresses.
+
+**MQTT connected but no readings appeared.** Check the output paths reported
+by `octovicon run`. The monitor writes dashboard readings into those files.
+For a service, use `octovicon logs --follow` to see connection and write
+messages. Verify that MQTT access is enabled on the GX if the files remain
+empty or stale.
+
+**You explicitly need an unverified connection.** For an unpinned device,
+`octovicon run --insecure` skips certificate verification for that run.
+`octovicon configure --insecure` saves the choice for future runs and the
+user service. Existing profiles retain their saved choice. To restore
+verification, run `octovicon configure --no-insecure` and restart the
+service. Disabling verification may expose your password or saved session
+to an impersonator. It cannot override a previously approved certificate pin.
 
 ## Use the readings
 
@@ -95,6 +136,8 @@ a reading is current. The monitor replaces each output file atomically.
 
 `octovicon configure` saves the settings you supply and keeps the remaining
 settings. The same options on `octovicon run` apply only to that invocation.
+To supply a host directly, use `octovicon run cerbo.local` or
+`octovicon run --host cerbo.local`.
 The following commands save a two-second write interval and change the JSON path.
 
 ```bash
@@ -106,8 +149,10 @@ Use `--config FILE` with `configure` or `run` for another profile. The
 packaged service uses the default configuration. If two devices are monitored
 concurrently, give each its own cache directory and output paths.
 
-Raw diagnostics are opt-in. They can contain serial numbers, network details
-and device settings. Inspect them before sharing. To capture a snapshot in
+Raw diagnostics are opt-in. With `run`, `--raw-output` and `--output-raw`
+both accept an optional file path. Use `--include-raw` to write the default
+`raw.json` in the cache directory. Raw data can contain serial numbers,
+network details and device settings. Inspect it before sharing. To capture a snapshot in
 the default cache directory and replay it without a device, first stop any
 running service, then run the following commands. Press Ctrl+C after readings
 appear in the first run.
@@ -124,6 +169,7 @@ octovicon run --load-snapshot "$cache/raw.json" --cache-dir "$cache/replay" \
 | Purpose | Default per-user location |
 | --- | --- |
 | Monitor settings | `~/.config/octovicon/config.json` |
+| Approved local device certificates | `~/.config/octovicon/trusted-certificates/` (one fingerprint per host) |
 | JSON and Conky outputs | `~/.cache/octovicon/status.json`, `~/.cache/octovicon/conky.txt` |
 | Saved GX session and monitor state | `~/.cache/octovicon/auth.json`, `~/.cache/octovicon/state.json` |
 | Optional raw diagnostics | `~/.cache/octovicon/raw.json` |

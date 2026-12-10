@@ -3,7 +3,8 @@
 # Exercises the release .deb, a real user manager, and both APT removal modes.
 set -Eeuo pipefail
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-[[ $# == 1 && $EUID == 0 ]] || die "Usage: sudo $0 path/to/octovicon.deb"
+[[ ( $# == 1 || $# == 2 ) && $EUID == 0 ]] || die "Usage: sudo $0 path/to/octovicon.deb [published-version-to-upgrade-from]"
+baseline=${2:-}
 [[ $(cat /proc/1/comm) == systemd ]] || die "This test requires a booted systemd VM"
 deb=$(realpath "$1")
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -49,6 +50,42 @@ ctl set-environment HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" XDG_CONFIG_HOM
 # Stage locally so the _apt user can read an artifact from any checkout.
 chmod 0755 "$work"
 install -m0644 -- "$deb" "$work/release.deb"
+if [[ -n $baseline ]]; then
+    dpkg --compare-versions "$baseline" lt "$version" || die 'Baseline must precede the candidate version'
+    # The workflow enrolled this VM in the signed feed for its Ubuntu suite.
+    apt-get -qy install "octovicon=$baseline"
+    [[ $(as_user octovicon --version) == "OctoViCon $baseline" ]]
+    profile=$home/upgrade-profile
+    old_config=$profile/config/octovicon/config.json
+    old_auth=$profile/cache/octovicon/auth.json
+    upgrade_cli() {
+        as_user env XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache" octovicon "$@"
+    }
+    upgrade_cli configure --host cerbo-upgrade.local --write-interval 6 --compact-json
+    as_user mkdir -pm0700 "$profile/cache/octovicon"
+    as_user sh -c 'umask 077; cat > "$1"' sh "$old_auth" <<'AUTH'
+{"type":"venus_session","host":"cerbo-upgrade.local","session_cookie":"integration-fixture-only"}
+AUTH
+    # Test the normal cached session file without contacting an external device.
+    sha256sum "$old_config" "$old_auth" > "$work/before-upgrade.sha256"
+    as_user octovicon enable
+    ctl is-enabled --quiet octovicon.service
+    apt-get -qy --only-upgrade install "$work/release.deb"
+    [[ $(dpkg-query -W -f='${Version}' octovicon) == "$version" ]]
+    [[ $(upgrade_cli --version) == "OctoViCon $version" ]]
+    ctl is-enabled --quiet octovicon.service
+    [[ $(ctl is-active octovicon.service || :) == inactive ]]
+    install -o "$user" -m0600 tests/fixtures/cerbo-snapshot.json "$profile/input.json"
+    upgrade_cli run --load-snapshot "$profile/input.json"
+    [[ -s $profile/cache/octovicon/status.json && -s $profile/cache/octovicon/conky.txt ]]
+    sha256sum --check "$work/before-upgrade.sha256"
+    for file in "$old_config" "$old_auth"; do [[ $(stat -c '%a:%u' "$file") == "600:$uid" ]]; done
+    as_user octovicon disable
+    apt-get -qy purge octovicon
+    sha256sum --check "$work/before-upgrade.sha256"
+    printf 'APT upgrade from published %s to %s passed.\n' "$baseline" "$version"
+fi
+
 apt-get -qy install "$work/release.deb" bash-completion man-db
 [[ $(dpkg-query -W -f='${Version}' octovicon) == "$version" ]]
 [[ $(as_user sh -c 'command -v octovicon') == /usr/bin/octovicon ]]
@@ -115,8 +152,11 @@ ctl is-active --quiet "$unit"
 # The drop-in has served its purpose. Keep the currently active service for
 # prerm, but don't leave a user unit definition around after the package goes.
 as_user rm -f -- "$dropdir/offline-test.conf"
+# A root invocation can leave a Python bytecode cache in the private directory.
+# Exercise cleanup even when the builder disables implicit bytecode generation.
+/usr/bin/python3 -m py_compile /usr/lib/octovicon/octovicon_tls.py
 apt-get -qy remove octovicon
-[[ ! -e /usr/bin/octovicon && ! -e /usr/lib/octovicon/octovicon.py ]]
+[[ ! -e /usr/bin/octovicon && ! -e /usr/lib/octovicon ]]
 [[ ! -e /usr/lib/systemd/user/$unit && ! -e /usr/lib/systemd/user-preset/50-octovicon.preset ]]
 [[ ! -e /usr/share/man/man1/octovicon.1.gz && ! -e /usr/share/bash-completion/completions/octovicon ]]
 if ctl is-active --quiet "$unit"; then die 'Removal left the user service active'; fi

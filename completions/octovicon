@@ -36,7 +36,7 @@ _octovicon()
         --host) kind=hostname ;;
         --cache-dir) kind=directory ;;
         --config|--output|--text-output|--load-snapshot|--ca-file) kind=file ;;
-        --raw-output)
+        --raw-output|--output-raw)
             # The diagnostic filename is optional.
             if [[ $value != -* || -n $prefix ]]; then kind=file; fi ;;
         --write-interval) return 0 ;;
@@ -56,12 +56,17 @@ _octovicon()
         '') options='configure run start stop restart enable disable status logs -h --help --version --config' ;;
         configure|run)
             options='-h --help --config --host --cache-dir --output --text-output --raw-output --no-raw-output --write-interval --compact-json --no-compact-json --raw-payloads --no-raw-payloads --debug --no-debug --ca-file --insecure --no-insecure'
-            if [[ $command == run ]]; then options+=' --load-snapshot --reset-auth'; fi ;;
+            if [[ $command == run ]]; then options+=' --output-raw --include-raw --load-snapshot --reset-auth --trust-new-certificate'; fi ;;
         enable|disable) options='-h --help --now' ;;
         logs) options='-h --help -f --follow' ;;
         *) options='-h --help' ;;
     esac
     mapfile -t COMPREPLY < <(compgen -W "$options" -- "$cur")
+    if [[ $command == run && $prev == run && $cur != -* ]]; then
+        local -a hosts
+        mapfile -t hosts < <(compgen -A hostname -- "$cur")
+        COMPREPLY+=("${hosts[@]}")
+    fi
 }
 
 complete -F _octovicon octovicon

@@ -16,7 +16,7 @@ trap 'rm -rf -- "$work"' EXIT
 root=$work/package
 
 install -Dm755 src/octovicon.py "$root/usr/lib/octovicon/octovicon.py"
-install -m644 VERSION "$root/usr/lib/octovicon/VERSION"
+install -m644 src/octovicon_tls.py VERSION "$root/usr/lib/octovicon/"
 install -d "$root/usr/bin"
 ln -s ../lib/octovicon/octovicon.py "$root/usr/bin/octovicon"
 install -Dm644 systemd/octovicon.service "$root/usr/lib/systemd/user/octovicon.service"

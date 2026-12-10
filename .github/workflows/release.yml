@@ -92,7 +92,7 @@ jobs:
         with:
           name: deb-universal
           path: candidate
-      - name: Verify APT download, install and purge
+      - name: Verify signed APT download, update from 3.0.0 and purge
         run: |
           sudo env VDM_PACKAGES_URL="$VDM_PACKAGES_URL" bash scripts/configure-vdm-apt.sh
           sudo apt-get -o APT::Update::Error-Mode=any update
@@ -100,7 +100,9 @@ jobs:
           (cd downloaded && apt-get download "octovicon=$VERSION")
           cmp candidate/*.deb downloaded/*.deb
           test "$(LC_ALL=C apt-cache policy octovicon | awk '$1 == "Candidate:" {print $2}')" = "$VERSION"
-          sudo apt-get install -y octovicon
+          sudo apt-get install -y octovicon=3.0.0
+          test "$(octovicon --version)" = 'OctoViCon 3.0.0'
+          sudo apt-get install --only-upgrade -y octovicon
           test "$(dpkg-query -W -f='${Version}' octovicon)" = "$VERSION"
           test "$(command -v octovicon)" = /usr/bin/octovicon
           octovicon --version

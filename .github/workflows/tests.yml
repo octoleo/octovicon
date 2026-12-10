@@ -59,5 +59,10 @@ jobs:
         with:
           name: deb-universal
           path: dist
-      - name: Test APT lifecycle and user service
-        run: sudo bash scripts/test-package.sh "dist/octovicon_$(cat VERSION)_all.deb"
+      - name: Test signed 3.0.0 upgrade, clean installation and user service
+        env:
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+        run: |
+          sudo env VDM_PACKAGES_URL="$VDM_PACKAGES_URL" bash scripts/configure-vdm-apt.sh
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo bash scripts/test-package.sh "dist/octovicon_$(cat VERSION)_all.deb" 3.0.0

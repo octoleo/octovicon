@@ -16,12 +16,13 @@ import ssl
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+import octovicon_tls
+
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -453,8 +454,11 @@ def https_request(
     timeout: int = 15,
 ) -> Tuple[int, str, CookieJar]:
     jar = CookieJar()
+    # A pinned local peer must connect directly, without a proxy resolving
+    # the target. Keep normal HTTPS proxy behavior for CA-verified connections.
+    direct = [urllib.request.ProxyHandler({})] if hasattr(context, "octovicon_pin") else []
     opener = urllib.request.build_opener(
-        NoRedirect(),
+        NoRedirect(), *direct,
         urllib.request.HTTPSHandler(context=context),
         urllib.request.HTTPCookieProcessor(jar),
     )
@@ -535,7 +539,9 @@ def ensure_session(host: str, auth_file: Path, reset_auth: bool, context: ssl.SS
 
     auth = load_json(auth_file)
     session = auth.get("session_cookie")
-    if auth.get("type") == "venus_session" and auth.get("host") == host and isinstance(session, str) and session:
+    peer = getattr(context, "octovicon_pin", None)
+    if (auth.get("type") == "venus_session" and auth.get("host") == host
+            and auth.get("tls_fingerprint") == peer and isinstance(session, str) and session):
         if validate_session(host, session, context):
             log("Using saved Venus web session")
             return {
@@ -564,6 +570,8 @@ def ensure_session(host: str, auth_file: Path, reset_auth: bool, context: ssl.SS
         "session_cookie": session,
         "created_utc": utc_now(),
     }
+    if peer:
+        auth["tls_fingerprint"] = peer
     save_private_json(auth_file, auth)
     log(f"Saved Venus web session -> {auth_file}")
     return auth
@@ -614,7 +622,7 @@ class VictronMonitor:
         include_raw_payloads: bool,
         debug: bool,
     ) -> None:
-        self.data_lock = threading.Lock()
+        self.reported_live_write = False
         self.tls_context: Optional[ssl.SSLContext] = None
         self.host = host
         self.session_cookie = session_cookie
@@ -642,7 +650,7 @@ class VictronMonitor:
 
         state = load_json(self.state_file)
         cached_portal = state.get("portal_id")
-        if state.get("host") == self.host and isinstance(cached_portal, str) and cached_portal:
+        if isinstance(cached_portal, str) and cached_portal:
             self.portal_id = cached_portal
 
     def debug_log(self, message: str) -> None:
@@ -660,8 +668,17 @@ class VictronMonitor:
 
         options = {}
         if hasattr(mqtt, "CallbackAPIVersion"):
-            options["callback_api_version"] = mqtt.CallbackAPIVersion.VERSION1
-        client = mqtt.Client(client_id=f"octovicon-{os.getpid()}-{int(time.time())}",
+            options["callback_api_version"] = mqtt.CallbackAPIVersion.VERSION2
+        client_type = mqtt.Client
+        if hasattr(self.tls_context, "octovicon_pin"):
+            # Paho's public proxy_set has no "off" mode. Its connection factory
+            # consults this hook on each connection, including reconnects.
+            class DirectGXClient(mqtt.Client):
+                def _get_proxy(self):
+                    return None
+
+            client_type = DirectGXClient
+        client = client_type(client_id=f"octovicon-{os.getpid()}-{int(time.time())}",
                              protocol=mqtt.MQTTv311, transport="websockets", **options)
 
         client.ws_set_options(
@@ -675,11 +692,12 @@ class VictronMonitor:
         if self.tls_context is None:
             raise RuntimeError("TLS context was not configured")
         client.tls_set_context(self.tls_context)
-        if self.tls_context.verify_mode == ssl.CERT_NONE:
+        if not self.tls_context.check_hostname:
+            # The TLS context enforces local-peer and certificate pin checks.
             client.tls_insecure_set(True)
 
         client.on_connect = self.on_connect
-        client.on_disconnect = self.on_disconnect
+        client.on_disconnect = self.on_disconnect_v2 if options else self.on_disconnect
         client.on_message = self.on_message
         client.on_subscribe = self.on_subscribe
         client.on_log = self.on_log if self.debug else None
@@ -697,9 +715,7 @@ class VictronMonitor:
             code = 0 if str(rc).lower() in ("success", "0") else 1
 
         if code != 0:
-            self.connected = False
-            log(f"GX refused the MQTT connection ({rc}); retrying")
-            return
+            fatal(f"MQTT CONNECT failed with code {rc}")
 
         self.connected = True
         log(f"Connected to wss://{self.host}:{MQTT_PORT}{MQTT_PATH}")
@@ -719,14 +735,13 @@ class VictronMonitor:
         if self.running:
             log(f"Disconnected from GX MQTT WebSocket: {rc}")
 
+    def on_disconnect_v2(self, client: Any, userdata: Any, disconnect_flags: Any, reason_code: Any, properties: Any) -> None:
+        self.on_disconnect(client, userdata, reason_code, properties)
+
     def on_subscribe(self, client: Any, userdata: Any, mid: int, granted_qos: Any, properties: Any = None) -> None:
         self.debug_log(f"Subscribed: mid={mid}")
 
     def on_message(self, client: Any, userdata: Any, message: Any) -> None:
-        with self.data_lock:
-            self.update_message(message)
-
-    def update_message(self, message: Any) -> None:
         topic = str(message.topic)
         portal_id = portal_from_topic(topic)
         if portal_id and portal_id != self.portal_id:
@@ -867,21 +882,24 @@ class VictronMonitor:
             for item in batteries:
                 if isinstance(item, dict) and item.get("active_battery_service") is True:
                     return item
-            if len(batteries) == 1 and isinstance(batteries[0], dict):
-                return batteries[0]
+            for item in batteries:
+                if isinstance(item, dict):
+                    return item
         return {}
 
-    @staticmethod
-    def device_prefix(service: str, devices: Dict[str, Any], *selections: Any) -> str:
-        for selection in selections:
-            name, slash, instance = str(selection).rpartition("/")
-            if slash and name not in (service, f"com.victronenergy.{service}"):
-                continue
-            if instance in devices:
-                return f"{service}/{instance}"
-        if len(devices) == 1:
-            return f"{service}/{next(iter(devices))}"
-        return ""  # Multiple devices and no match. Do not attribute another device's data.
+    def discover_instance(self, service_type: str) -> Optional[str]:
+        prefix = f"{service_type}/"
+        for path in sorted(self.values):
+            if path.startswith(prefix) and path.endswith("/DeviceInstance"):
+                parts = path.split("/")
+                if len(parts) >= 2:
+                    return parts[1]
+        for path in sorted(self.values):
+            if path.startswith(prefix):
+                parts = path.split("/")
+                if len(parts) >= 2:
+                    return parts[1]
+        return None
 
     def build_extra_dashboard_values(self) -> Dict[str, Any]:
         extra: Dict[str, Any] = {}
@@ -1350,11 +1368,6 @@ class VictronMonitor:
         vebus = self.format_vebus()
         temperatures = self.format_temperatures()
 
-        active_battery_service = active_battery.get("id") or values.get("system/0/ActiveBatteryService")
-        battery = self.device_prefix("battery", batteries, active_battery_service, values.get("system/0/ActiveBmsInstance"))
-        vebus_path = self.device_prefix("vebus", vebus, values.get("system/0/VebusInstance"))
-        grid = self.device_prefix("grid", grid_meters)
-
         system_state_code = int_or_none(first_value(values, ["system/0/SystemState/State", "system/0/Dc/Battery/State"]))
         ac_source_code = int_or_none(values.get("system/0/Ac/ActiveIn/Source"))
 
@@ -1369,7 +1382,9 @@ class VictronMonitor:
         ac_genset_phases = phase_values(values, "system/0/Ac/Genset")
 
         # Grid: use the system AC grid aggregate first; fall back to grid meter.
-        grid_power = self.total_for_ac_group("system/0/Ac/Grid")
+        grid_power = first_number(values, ["system/0/Ac/Grid/L1/Power", "grid/0/Ac/Power"])
+        if grid_power is None:
+            grid_power = sum_phase_power(ac_grid_phases)
         if grid_power is None:
             grid_power = sum_numbers(meter.get("power_w") for meter in grid_meters.values())
         grid_power = grid_power if grid_power is not None else 0.0
@@ -1388,7 +1403,7 @@ class VictronMonitor:
         dc_pv_power = first_number(values, ["system/0/Dc/Pv/Power"])
         if dc_pv_power is None:
             dc_pv_power = sum_numbers(
-                first_number(charger, ["link_yield_power_w", "yield_power_w", "calculated_charge_power_w"])
+                first_number(charger, ["Link/Yield/Power", "Yield/Power", "calculated_charge_power_w"])
                 for charger in solarchargers.values()
             )
 
@@ -1401,9 +1416,9 @@ class VictronMonitor:
         solar_total_power = sum_numbers([dc_pv_power, ac_pv_power])
 
         # Battery/inverter-charger signs: keep signed value and split into dashboard-ready charge/discharge buckets.
-        battery_voltage = first_value(values, ["system/0/Dc/Battery/Voltage", f"{battery}/Dc/0/Voltage"])
-        battery_current = first_value(values, ["system/0/Dc/Battery/Current", f"{battery}/Dc/0/Current"])
-        battery_power = first_number(values, ["system/0/Dc/Battery/Power", f"{battery}/Dc/0/Power"])
+        battery_voltage = first_value(values, ["system/0/Dc/Battery/Voltage", "battery/512/Dc/0/Voltage"])
+        battery_current = first_value(values, ["system/0/Dc/Battery/Current", "battery/512/Dc/0/Current"])
+        battery_power = first_number(values, ["system/0/Dc/Battery/Power", "battery/512/Dc/0/Power"])
         if battery_power is None:
             volts = as_number(battery_voltage)
             amps = as_number(battery_current)
@@ -1414,9 +1429,10 @@ class VictronMonitor:
         inverter_charger_power = first_number(values, ["system/0/Dc/InverterCharger/Power", "system/0/Dc/Vebus/Power"])
         inverter_charger_current = first_number(values, ["system/0/Dc/InverterCharger/Current", "system/0/Dc/Vebus/Current"])
 
+        active_battery_service = active_battery.get("id") or values.get("system/0/ActiveBatteryService")
         active_battery_name = active_battery.get("name") or first_value(
             values,
-            ["system/0/AutoSelectedBatteryService", f"{battery}/CustomName", f"{battery}/ProductName"],
+            ["system/0/AutoSelectedBatteryService", "battery/512/CustomName", "battery/512/ProductName"],
         )
 
         dashboard = {
@@ -1455,24 +1471,24 @@ class VictronMonitor:
                 "name": active_battery_name,
                 "service_id": active_battery_service,
                 "active_bms_instance": values.get("system/0/ActiveBmsInstance"),
-                "soc_percent": clean_number(first_value(values, ["system/0/Dc/Battery/Soc", f"{battery}/Soc"])),
-                "soh_percent": clean_number(first_value(values, [f"{battery}/Soh"])),
+                "soc_percent": clean_number(first_value(values, ["system/0/Dc/Battery/Soc", "battery/512/Soc"])),
+                "soh_percent": clean_number(first_value(values, ["battery/512/Soh"])),
                 "voltage_v": clean_number(active_battery.get("voltage", battery_voltage)),
                 "current_a": clean_number(active_battery.get("current", battery_current)),
                 "power_w": clean_number(active_battery.get("power", battery_power)),
                 "charge_power_w": clean_number(max_zero(active_battery.get("power", battery_power))),
                 "discharge_power_w": clean_number(negative_as_positive(active_battery.get("power", battery_power))),
                 "direction": signed_direction(active_battery.get("power", battery_power), "charging", "discharging"),
-                "temperature_c": clean_number(active_battery.get("temperature", first_value(values, ["system/0/Dc/Battery/Temperature", f"{battery}/Dc/0/Temperature"]))),
+                "temperature_c": clean_number(active_battery.get("temperature", first_value(values, ["system/0/Dc/Battery/Temperature", "battery/512/Dc/0/Temperature"]))),
                 "state_code": clean_number(active_battery.get("state", values.get("system/0/Dc/Battery/State"))),
                 "charge_voltage_v": clean_number(values.get("system/0/Dc/Battery/ChargeVoltage")),
                 "time_to_go_seconds": clean_number(values.get("system/0/Dc/Battery/TimeToGo")),
-                "installed_capacity_ah": clean_number(first_value(values, [f"{battery}/InstalledCapacity", f"{battery}/Capacity", f"{vebus_path}/Dc/0/Capacity"])),
+                "installed_capacity_ah": clean_number(first_value(values, ["battery/512/InstalledCapacity", "battery/512/Capacity", "vebus/276/Dc/0/Capacity"])),
                 "limits": {
-                    "low_voltage_v": clean_number(first_value(values, [f"{battery}/Info/BatteryLowVoltage", f"{vebus_path}/BatteryOperationalLimits/BatteryLowVoltage"])),
-                    "max_charge_current_a": clean_number(first_value(values, [f"{battery}/Info/MaxChargeCurrent", f"{vebus_path}/BatteryOperationalLimits/MaxChargeCurrent"])),
-                    "max_charge_voltage_v": clean_number(first_value(values, [f"{battery}/Info/MaxChargeVoltage", f"{vebus_path}/BatteryOperationalLimits/MaxChargeVoltage"])),
-                    "max_discharge_current_a": clean_number(first_value(values, [f"{battery}/Info/MaxDischargeCurrent", f"{vebus_path}/BatteryOperationalLimits/MaxDischargeCurrent"])),
+                    "low_voltage_v": clean_number(first_value(values, ["battery/512/Info/BatteryLowVoltage", "vebus/276/BatteryOperationalLimits/BatteryLowVoltage"])),
+                    "max_charge_current_a": clean_number(first_value(values, ["battery/512/Info/MaxChargeCurrent", "vebus/276/BatteryOperationalLimits/MaxChargeCurrent"])),
+                    "max_charge_voltage_v": clean_number(first_value(values, ["battery/512/Info/MaxChargeVoltage", "vebus/276/BatteryOperationalLimits/MaxChargeVoltage"])),
+                    "max_discharge_current_a": clean_number(first_value(values, ["battery/512/Info/MaxDischargeCurrent", "vebus/276/BatteryOperationalLimits/MaxDischargeCurrent"])),
                 },
                 "batteries": batteries,
             },
@@ -1494,12 +1510,12 @@ class VictronMonitor:
                 "import_power_w": clean_number(max_zero(grid_power)),
                 "export_power_w": clean_number(negative_as_positive(grid_power)),
                 "direction": signed_direction(grid_power, "import", "export"),
-                "voltage_v": clean_number(first_value(values, [f"{grid}/Ac/L1/Voltage", "system/0/Ac/Grid/L1/Voltage"])),
-                "current_a": clean_number(first_value(values, [f"{grid}/Ac/L1/Current", "system/0/Ac/Grid/L1/Current"])),
-                "frequency_hz": clean_number(values.get(f"{grid}/Ac/Frequency")),
-                "power_factor": clean_number(values.get(f"{grid}/Ac/PowerFactor")),
-                "energy_forward_kwh": clean_number(values.get(f"{grid}/Ac/Energy/Forward")),
-                "energy_reverse_kwh": clean_number(values.get(f"{grid}/Ac/Energy/Reverse")),
+                "voltage_v": clean_number(first_value(values, ["grid/0/Ac/L1/Voltage", "system/0/Ac/Grid/L1/Voltage"])),
+                "current_a": clean_number(first_value(values, ["grid/0/Ac/L1/Current", "system/0/Ac/Grid/L1/Current"])),
+                "frequency_hz": clean_number(values.get("grid/0/Ac/Frequency")),
+                "power_factor": clean_number(values.get("grid/0/Ac/PowerFactor")),
+                "energy_forward_kwh": clean_number(values.get("grid/0/Ac/Energy/Forward")),
+                "energy_reverse_kwh": clean_number(values.get("grid/0/Ac/Energy/Reverse")),
                 "phases": ac_grid_phases,
                 "meters": grid_meters,
             },
@@ -1567,7 +1583,7 @@ class VictronMonitor:
             "timestamp_utc": utc_now(),
             "connection": {
                 "host": self.host,
-                "url": f"wss://{url_host(self.host)}:{MQTT_PORT}{MQTT_PATH}" if self.host else None,
+                "url": f"wss://{self.host}:{MQTT_PORT}{MQTT_PATH}" if self.host else None,
                 "connected": self.connected,
                 "portal_id": self.portal_id,
                 "message_count": self.message_count,
@@ -1590,7 +1606,7 @@ class VictronMonitor:
             "timestamp_utc": utc_now(),
             "connection": {
                 "host": self.host,
-                "url": f"wss://{url_host(self.host)}:{MQTT_PORT}{MQTT_PATH}" if self.host else None,
+                "url": f"wss://{self.host}:{MQTT_PORT}{MQTT_PATH}" if self.host else None,
                 "connected": self.connected,
                 "portal_id": self.portal_id,
                 "message_count": self.message_count,
@@ -1757,13 +1773,18 @@ class VictronMonitor:
         return "".join(f"{key}={conky_scalar(value)}\n" for key, value in lines)
 
     def write_outputs(self) -> None:
-        with self.data_lock:
-            status = self.build_status()
-            raw = self.build_raw_output() if self.raw_output_json is not None else None
+        status = self.build_status()
         atomic_write_json(self.output_json, status, compact=self.compact_json)
         atomic_write_text(self.output_text, self.conky_text(status))
-        if self.raw_output_json is not None and raw is not None:
-            atomic_write_json(self.raw_output_json, raw, compact=self.compact_json, mode=0o600)
+
+        if self.raw_output_json is not None:
+            atomic_write_json(self.raw_output_json, self.build_raw_output(), compact=self.compact_json, mode=0o600)
+
+        connection = status["connection"]
+        if not self.reported_live_write and connection["connected"] and connection["topic_count"]:
+            log(f"Wrote live GX data to {self.output_json} and {self.output_text} "
+                f"({connection['message_count']} messages, {connection['topic_count']} topics).")
+            self.reported_live_write = True
 
     def stop(self) -> None:
         self.running = False
@@ -1796,21 +1817,12 @@ class VictronMonitor:
 
                 time.sleep(0.2)
         finally:
-            self.client.disconnect()
-            self.client.loop_stop()
-            self.connected = False
             self.write_outputs()
+            if self.client is not None:
+                self.client.loop_stop()
+                self.client.disconnect()
 
     def load_snapshot_data(self, data: Dict[str, Any]) -> None:
-        if isinstance(data.get("values_flat"), dict):
-            # Accept the diagnostic export produced by --raw-output as an input.
-            connection = data.get("connection", {})
-            if not isinstance(connection, dict):
-                raise ValueError("Snapshot connection must be an object")
-            data = {**connection, "latest_values": data["values_flat"],
-                    "latest_payloads": data.get("payloads_flat"), "last_seen": data.get("last_seen_flat")}
-        if not isinstance(data.get("latest_values"), dict):
-            raise ValueError("Snapshot must contain a latest_values or values_flat object")
         self.host = str(data.get("host") or self.host or "snapshot")
         self.portal_id = str(data.get("portal_id") or "") or None
         self.connected = False
@@ -1855,11 +1867,15 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
                                 argument_default=argparse.SUPPRESS)
         p.add_argument("--config", metavar="FILE", help=config_help)
         p.add_argument("--host", help="GX hostname or IP address")
+        if name == "run":
+            p.add_argument("host_arg", nargs="?", metavar="HOST", help="GX hostname or IP address")
+            p.add_argument("--include-raw", action="store_true", help="Write the default raw diagnostic output")
         p.add_argument("--cache-dir", metavar="DIR", help="Directory for dashboard, state and session files")
         p.add_argument("--output", metavar="FILE", help="Dashboard JSON path (default: CACHE/status.json)")
         p.add_argument("--text-output", metavar="FILE", help="Conky text path (default: CACHE/conky.txt)")
         raw = p.add_mutually_exclusive_group()
-        raw.add_argument("--raw-output", nargs="?", const=True, metavar="FILE",
+        raw_names = ("--raw-output", "--output-raw") if name == "run" else ("--raw-output",)
+        raw.add_argument(*raw_names, nargs="?", const=True, metavar="FILE",
                          help="Write raw diagnostics (default path: CACHE/raw.json)")
         raw.add_argument("--no-raw-output", dest="raw_output", action="store_false", help="Disable raw diagnostics")
         p.add_argument("--write-interval", type=float, metavar="SECONDS", help="Output interval (default 1; minimum 0.2)")
@@ -1869,8 +1885,10 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         tls = p.add_mutually_exclusive_group()
         tls.add_argument("--ca-file", metavar="PEM", help="Verify GX TLS against this certificate bundle")
         tls.add_argument("--insecure", action=argparse.BooleanOptionalAction,
-                         help="Skip GX TLS certificate verification (unsafe on untrusted networks)")
+                         help="Skip GX TLS certificate verification when no certificate is pinned (unsafe)")
         if name == "run":
+            tls.add_argument("--trust-new-certificate", action="store_true",
+                             help="Review and approve a changed local GX certificate in a terminal")
             p.add_argument("--reset-auth", action="store_true", help="Discard the saved login and authenticate in a terminal")
             p.add_argument("--load-snapshot", metavar="FILE", help="Render a raw snapshot without connecting to the GX")
     for command, summary in (
@@ -1884,6 +1902,10 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         if command == "logs":
             p.add_argument("-f", "--follow", action="store_true", help="Follow new journal entries")
     args = parser.parse_args(argv)
+    if getattr(args, "host_arg", None) and not getattr(args, "host", None):
+        args.host = args.host_arg
+    if getattr(args, "include_raw", False) and not hasattr(args, "raw_output"):
+        args.raw_output = True
     if hasattr(args, "config") and args.command not in {"configure", "run"}:
         parser.error("--config applies to configure and run; the user service reads the default configuration")
     return args
@@ -1962,6 +1984,9 @@ def monitor_paths(settings: Dict[str, Any], config: Path, snapshot: Optional[str
     if settings["ca_file"]:
         paths.append(Path(settings["ca_file"]))
     resolved = [p.resolve() for p in paths]
+    trust = (xdg_directory("XDG_CONFIG_HOME", ".config") / "trusted-certificates").resolve()
+    if any(p.is_relative_to(trust) for p in [*resolved, cache.resolve()]):
+        raise ValueError("Keep the certificate trust directory separate from configuration, cache and output files")
     if len(set(resolved)) != len(resolved) or cache.resolve() in resolved:
         raise ValueError("Configuration, output, session, state, certificate and snapshot paths must be distinct")
     return status, text, raw
@@ -1997,8 +2022,8 @@ def main(argv: List[str]) -> int:
             save_private_json(config_path, settings)
             print(f"Saved settings to {config_path}")
             return 0
-        if snapshot and getattr(args, "reset_auth", False):
-            raise ValueError("--reset-auth cannot be used with --load-snapshot")
+        if snapshot and (getattr(args, "reset_auth", False) or getattr(args, "trust_new_certificate", False)):
+            raise ValueError("--reset-auth and --trust-new-certificate cannot be used with --load-snapshot")
         cache_dir = Path(settings["cache_dir"])
         cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         monitor = VictronMonitor(
@@ -2010,6 +2035,15 @@ def main(argv: List[str]) -> int:
             data = load_json(expand(snapshot))
             if not data:
                 raise ValueError(f"Could not read snapshot JSON: {snapshot}")
+            # Feed the existing raw export format into the monitor's snapshot reader.
+            if isinstance(data.get("values_flat"), dict):
+                connection = data.get("connection", {})
+                if not isinstance(connection, dict):
+                    raise ValueError("Snapshot connection must be an object")
+                data = {**connection, "latest_values": data["values_flat"],
+                        "latest_payloads": data.get("payloads_flat"), "last_seen": data.get("last_seen_flat")}
+            if not isinstance(data.get("latest_values"), dict):
+                raise ValueError("Snapshot must contain a latest_values or values_flat object")
             monitor.load_snapshot_data(data)
             monitor.write_outputs()
             log(f"Wrote {status} and {text}")
@@ -2020,19 +2054,29 @@ def main(argv: List[str]) -> int:
         info = cache_dir.stat()
         if info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise ValueError(f"Choose a cache directory you own that others cannot write: {cache_dir}")
-        if settings["insecure"]:
-            log("Warning: GX TLS certificate verification is disabled")
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
-        else:
-            context = ssl.create_default_context(cafile=settings["ca_file"])
+        log(f"Starting OctoViCon for {monitor.host}")
+        log(f"Dashboard JSON output -> {monitor.output_json}")
+        log(f"Conky output -> {monitor.output_text}")
+        if monitor.raw_output_json is not None:
+            log(f"Raw diagnostic output -> {monitor.raw_output_json}")
+        auth_file = cache_dir / "auth.json"
+        context, changed = octovicon_tls.prepare_tls(
+            monitor.host, xdg_directory("XDG_CONFIG_HOME", ".config") / "trusted-certificates",
+            settings["ca_file"], settings["insecure"], getattr(args, "trust_new_certificate", False),
+            has_session=auth_file.exists(),
+        )
         monitor.tls_context = context
         monitor.session_cookie = ensure_session(
-            monitor.host, cache_dir / "auth.json", getattr(args, "reset_auth", False), context,
+            monitor.host, auth_file, changed or getattr(args, "reset_auth", False), context,
         )["session_cookie"]
-        signal.signal(signal.SIGINT, lambda *_: monitor.stop())
-        signal.signal(signal.SIGTERM, lambda *_: monitor.stop())
+        def handle_signal(signum: int, frame: Any) -> None:
+            log("Stopping OctoViCon")
+            monitor.stop()
+
+        signal.signal(signal.SIGINT, handle_signal)
+        signal.signal(signal.SIGTERM, handle_signal)
+        if sys.stdin.isatty():
+            log("Monitoring continuously. Press Ctrl+C to stop.")
         monitor.run()
         return 0
     except (ValueError, FileNotFoundError, PermissionError) as exc:
