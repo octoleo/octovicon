@@ -63,10 +63,22 @@ if [[ -n $baseline ]]; then
     }
     upgrade_cli configure --host cerbo-upgrade.local --write-interval 6 --compact-json
     as_user mkdir -pm0700 "$profile/cache/octovicon"
-    as_user sh -c 'umask 077; cat > "$1"' sh "$old_auth" <<'AUTH'
+    # Match the mode used by the 3.0.0 session writer, including on hosts with default ACLs.
+    as_user install -m0600 /dev/null "$old_auth"
+    as_user tee "$old_auth" >/dev/null <<'AUTH'
 {"type":"venus_session","host":"cerbo-upgrade.local","session_cookie":"integration-fixture-only"}
 AUTH
     # Test the normal cached session file without contacting an external device.
+    check_private_files() {
+        local path mode owner
+        for path in "$old_config" "$old_auth"; do
+            mode=$(stat --format=%a -- "$path")
+            owner=$(stat --format=%u -- "$path")
+            [[ $mode == 600 && $owner == "$uid" ]] ||
+                die "Expected $path to have mode 600 and owner $uid, found mode $mode and owner $owner"
+        done
+    }
+    check_private_files
     sha256sum "$old_config" "$old_auth" > "$work/before-upgrade.sha256"
     as_user octovicon enable
     ctl is-enabled --quiet octovicon.service
@@ -79,7 +91,7 @@ AUTH
     upgrade_cli run --load-snapshot "$profile/input.json"
     [[ -s $profile/cache/octovicon/status.json && -s $profile/cache/octovicon/conky.txt ]]
     sha256sum --check "$work/before-upgrade.sha256"
-    for file in "$old_config" "$old_auth"; do [[ $(stat -c '%a:%u' "$file") == "600:$uid" ]]; done
+    check_private_files
     as_user octovicon disable
     apt-get -qy purge octovicon
     sha256sum --check "$work/before-upgrade.sha256"
