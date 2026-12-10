@@ -93,6 +93,41 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(flow["grid_import_power_w"], 0)
         self.assertEqual(flow["grid_export_power_w"], 68)
 
+    def test_active_bms_and_vebus_use_the_discovered_device_instances(self):
+        snapshot = {
+            "latest_values": {
+                "system/0/ActiveBmsInstance": 54,
+                "battery/29/DeviceInstance": 29,
+                "battery/29/CustomName": "Reserve bank",
+                "battery/29/Soh": 78,
+                "battery/54/DeviceInstance": 54,
+                "battery/54/CustomName": "Main bank",
+                "battery/54/Soc": 81,
+                "battery/54/Soh": 99,
+                "battery/54/Dc/0/Voltage": 52,
+                "battery/54/Dc/0/Current": -3,
+                "battery/54/Info/MaxChargeVoltage": 56,
+                "vebus/17/DeviceInstance": 17,
+                "vebus/17/Dc/0/Capacity": 460,
+                "vebus/17/BatteryOperationalLimits/MaxChargeCurrent": 115,
+                "vebus/17/BatteryOperationalLimits/MaxChargeVoltage": 57
+            }
+        }
+        path = self.home / "alternative-instances.json"
+        path.write_text(json.dumps(snapshot))
+        self.cli("run", "--load-snapshot", path)
+        dashboard = self.load(self.cache / "status.json")["dashboard"]
+        battery = dashboard["battery"]
+        self.assertEqual(battery["name"], "Main bank")
+        self.assertEqual(battery["soc_percent"], 81)
+        self.assertEqual(battery["soh_percent"], 99)
+        self.assertEqual(battery["voltage_v"], 52)
+        self.assertEqual(battery["current_a"], -3)
+        self.assertEqual(dashboard["power_flow"]["battery_power_w"], -156)
+        self.assertEqual(battery["installed_capacity_ah"], 460)
+        self.assertEqual(battery["limits"]["max_charge_current_a"], 115)
+        self.assertEqual(battery["limits"]["max_charge_voltage_v"], 56)
+
     def test_config_persists_while_run_overrides_only_this_invocation(self):
         configured = self.home / "renderer output.json"
         transient = self.home / "run output.json"

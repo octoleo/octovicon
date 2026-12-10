@@ -867,24 +867,21 @@ class VictronMonitor:
             for item in batteries:
                 if isinstance(item, dict) and item.get("active_battery_service") is True:
                     return item
-            for item in batteries:
-                if isinstance(item, dict):
-                    return item
+            if len(batteries) == 1 and isinstance(batteries[0], dict):
+                return batteries[0]
         return {}
 
-    def discover_instance(self, service_type: str) -> Optional[str]:
-        prefix = f"{service_type}/"
-        for path in sorted(self.values):
-            if path.startswith(prefix) and path.endswith("/DeviceInstance"):
-                parts = path.split("/")
-                if len(parts) >= 2:
-                    return parts[1]
-        for path in sorted(self.values):
-            if path.startswith(prefix):
-                parts = path.split("/")
-                if len(parts) >= 2:
-                    return parts[1]
-        return None
+    @staticmethod
+    def device_prefix(service: str, devices: Dict[str, Any], *selections: Any) -> str:
+        for selection in selections:
+            name, slash, instance = str(selection).rpartition("/")
+            if slash and name not in (service, f"com.victronenergy.{service}"):
+                continue
+            if instance in devices:
+                return f"{service}/{instance}"
+        if len(devices) == 1:
+            return f"{service}/{next(iter(devices))}"
+        return ""  # Multiple devices and no match. Do not attribute another device's data.
 
     def build_extra_dashboard_values(self) -> Dict[str, Any]:
         extra: Dict[str, Any] = {}
@@ -1353,6 +1350,11 @@ class VictronMonitor:
         vebus = self.format_vebus()
         temperatures = self.format_temperatures()
 
+        active_battery_service = active_battery.get("id") or values.get("system/0/ActiveBatteryService")
+        battery = self.device_prefix("battery", batteries, active_battery_service, values.get("system/0/ActiveBmsInstance"))
+        vebus_path = self.device_prefix("vebus", vebus, values.get("system/0/VebusInstance"))
+        grid = self.device_prefix("grid", grid_meters)
+
         system_state_code = int_or_none(first_value(values, ["system/0/SystemState/State", "system/0/Dc/Battery/State"]))
         ac_source_code = int_or_none(values.get("system/0/Ac/ActiveIn/Source"))
 
@@ -1399,9 +1401,9 @@ class VictronMonitor:
         solar_total_power = sum_numbers([dc_pv_power, ac_pv_power])
 
         # Battery/inverter-charger signs: keep signed value and split into dashboard-ready charge/discharge buckets.
-        battery_voltage = first_value(values, ["system/0/Dc/Battery/Voltage", "battery/512/Dc/0/Voltage"])
-        battery_current = first_value(values, ["system/0/Dc/Battery/Current", "battery/512/Dc/0/Current"])
-        battery_power = first_number(values, ["system/0/Dc/Battery/Power", "battery/512/Dc/0/Power"])
+        battery_voltage = first_value(values, ["system/0/Dc/Battery/Voltage", f"{battery}/Dc/0/Voltage"])
+        battery_current = first_value(values, ["system/0/Dc/Battery/Current", f"{battery}/Dc/0/Current"])
+        battery_power = first_number(values, ["system/0/Dc/Battery/Power", f"{battery}/Dc/0/Power"])
         if battery_power is None:
             volts = as_number(battery_voltage)
             amps = as_number(battery_current)
@@ -1412,10 +1414,9 @@ class VictronMonitor:
         inverter_charger_power = first_number(values, ["system/0/Dc/InverterCharger/Power", "system/0/Dc/Vebus/Power"])
         inverter_charger_current = first_number(values, ["system/0/Dc/InverterCharger/Current", "system/0/Dc/Vebus/Current"])
 
-        active_battery_service = active_battery.get("id") or values.get("system/0/ActiveBatteryService")
         active_battery_name = active_battery.get("name") or first_value(
             values,
-            ["system/0/AutoSelectedBatteryService", "battery/512/CustomName", "battery/512/ProductName"],
+            ["system/0/AutoSelectedBatteryService", f"{battery}/CustomName", f"{battery}/ProductName"],
         )
 
         dashboard = {
@@ -1454,24 +1455,24 @@ class VictronMonitor:
                 "name": active_battery_name,
                 "service_id": active_battery_service,
                 "active_bms_instance": values.get("system/0/ActiveBmsInstance"),
-                "soc_percent": clean_number(first_value(values, ["system/0/Dc/Battery/Soc", "battery/512/Soc"])),
-                "soh_percent": clean_number(first_value(values, ["battery/512/Soh"])),
+                "soc_percent": clean_number(first_value(values, ["system/0/Dc/Battery/Soc", f"{battery}/Soc"])),
+                "soh_percent": clean_number(first_value(values, [f"{battery}/Soh"])),
                 "voltage_v": clean_number(active_battery.get("voltage", battery_voltage)),
                 "current_a": clean_number(active_battery.get("current", battery_current)),
                 "power_w": clean_number(active_battery.get("power", battery_power)),
                 "charge_power_w": clean_number(max_zero(active_battery.get("power", battery_power))),
                 "discharge_power_w": clean_number(negative_as_positive(active_battery.get("power", battery_power))),
                 "direction": signed_direction(active_battery.get("power", battery_power), "charging", "discharging"),
-                "temperature_c": clean_number(active_battery.get("temperature", first_value(values, ["system/0/Dc/Battery/Temperature", "battery/512/Dc/0/Temperature"]))),
+                "temperature_c": clean_number(active_battery.get("temperature", first_value(values, ["system/0/Dc/Battery/Temperature", f"{battery}/Dc/0/Temperature"]))),
                 "state_code": clean_number(active_battery.get("state", values.get("system/0/Dc/Battery/State"))),
                 "charge_voltage_v": clean_number(values.get("system/0/Dc/Battery/ChargeVoltage")),
                 "time_to_go_seconds": clean_number(values.get("system/0/Dc/Battery/TimeToGo")),
-                "installed_capacity_ah": clean_number(first_value(values, ["battery/512/InstalledCapacity", "battery/512/Capacity", "vebus/276/Dc/0/Capacity"])),
+                "installed_capacity_ah": clean_number(first_value(values, [f"{battery}/InstalledCapacity", f"{battery}/Capacity", f"{vebus_path}/Dc/0/Capacity"])),
                 "limits": {
-                    "low_voltage_v": clean_number(first_value(values, ["battery/512/Info/BatteryLowVoltage", "vebus/276/BatteryOperationalLimits/BatteryLowVoltage"])),
-                    "max_charge_current_a": clean_number(first_value(values, ["battery/512/Info/MaxChargeCurrent", "vebus/276/BatteryOperationalLimits/MaxChargeCurrent"])),
-                    "max_charge_voltage_v": clean_number(first_value(values, ["battery/512/Info/MaxChargeVoltage", "vebus/276/BatteryOperationalLimits/MaxChargeVoltage"])),
-                    "max_discharge_current_a": clean_number(first_value(values, ["battery/512/Info/MaxDischargeCurrent", "vebus/276/BatteryOperationalLimits/MaxDischargeCurrent"])),
+                    "low_voltage_v": clean_number(first_value(values, [f"{battery}/Info/BatteryLowVoltage", f"{vebus_path}/BatteryOperationalLimits/BatteryLowVoltage"])),
+                    "max_charge_current_a": clean_number(first_value(values, [f"{battery}/Info/MaxChargeCurrent", f"{vebus_path}/BatteryOperationalLimits/MaxChargeCurrent"])),
+                    "max_charge_voltage_v": clean_number(first_value(values, [f"{battery}/Info/MaxChargeVoltage", f"{vebus_path}/BatteryOperationalLimits/MaxChargeVoltage"])),
+                    "max_discharge_current_a": clean_number(first_value(values, [f"{battery}/Info/MaxDischargeCurrent", f"{vebus_path}/BatteryOperationalLimits/MaxDischargeCurrent"])),
                 },
                 "batteries": batteries,
             },
@@ -1493,12 +1494,12 @@ class VictronMonitor:
                 "import_power_w": clean_number(max_zero(grid_power)),
                 "export_power_w": clean_number(negative_as_positive(grid_power)),
                 "direction": signed_direction(grid_power, "import", "export"),
-                "voltage_v": clean_number(first_value(values, ["grid/0/Ac/L1/Voltage", "system/0/Ac/Grid/L1/Voltage"])),
-                "current_a": clean_number(first_value(values, ["grid/0/Ac/L1/Current", "system/0/Ac/Grid/L1/Current"])),
-                "frequency_hz": clean_number(values.get("grid/0/Ac/Frequency")),
-                "power_factor": clean_number(values.get("grid/0/Ac/PowerFactor")),
-                "energy_forward_kwh": clean_number(values.get("grid/0/Ac/Energy/Forward")),
-                "energy_reverse_kwh": clean_number(values.get("grid/0/Ac/Energy/Reverse")),
+                "voltage_v": clean_number(first_value(values, [f"{grid}/Ac/L1/Voltage", "system/0/Ac/Grid/L1/Voltage"])),
+                "current_a": clean_number(first_value(values, [f"{grid}/Ac/L1/Current", "system/0/Ac/Grid/L1/Current"])),
+                "frequency_hz": clean_number(values.get(f"{grid}/Ac/Frequency")),
+                "power_factor": clean_number(values.get(f"{grid}/Ac/PowerFactor")),
+                "energy_forward_kwh": clean_number(values.get(f"{grid}/Ac/Energy/Forward")),
+                "energy_reverse_kwh": clean_number(values.get(f"{grid}/Ac/Energy/Reverse")),
                 "phases": ac_grid_phases,
                 "meters": grid_meters,
             },
@@ -1803,7 +1804,10 @@ class VictronMonitor:
     def load_snapshot_data(self, data: Dict[str, Any]) -> None:
         if isinstance(data.get("values_flat"), dict):
             # Accept the diagnostic export produced by --raw-output as an input.
-            data = {**data.get("connection", {}), "latest_values": data["values_flat"],
+            connection = data.get("connection", {})
+            if not isinstance(connection, dict):
+                raise ValueError("Snapshot connection must be an object")
+            data = {**connection, "latest_values": data["values_flat"],
                     "latest_payloads": data.get("payloads_flat"), "last_seen": data.get("last_seen_flat")}
         if not isinstance(data.get("latest_values"), dict):
             raise ValueError("Snapshot must contain a latest_values or values_flat object")
@@ -1841,7 +1845,7 @@ def xdg_directory(variable: str, fallback: str) -> Path:
 
 def parse_args(argv: List[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog=APP_NAME, description=__doc__, allow_abbrev=False)
-    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument("--version", action="version", version=f"OctoViCon {VERSION}")
     config_help = "Settings file for configure or run (default: $XDG_CONFIG_HOME/octovicon/config.json)"
     parser.add_argument("--config", metavar="FILE", help=config_help, default=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest="command", required=True)
