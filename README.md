@@ -16,14 +16,22 @@ for your Ubuntu release.
 | 24.04 LTS | `noble` | `main` |
 | 26.04 LTS | `resolute` | `main` |
 
-If this machine already receives OctoVault or OctoSerat from that feed, go
-straight to the install command. On a new machine, follow the
+If this machine already receives OctoVault or OctoSerat from that feed,
+reuse its source. On a new machine, follow the
 [OctoLeo repository setup guide](https://get.vastdevelopmentmethod.com/assets/install.html?owner=octoleo)
 for your suite. Use its `Signed-By` keyring and verify the
 [full signing-key fingerprint](.github/vdm-apt-fingerprint),
 `D7AACCAC6EDB97EF1906EB46248D29AAC16BBD7F`. From a trusted checkout,
 `sudo bash scripts/configure-vdm-apt.sh` sets up the source and checks the
 fingerprint.
+
+Even for a package marked `all`, use the native architecture shown by
+`dpkg --print-architecture`. On amd64, check the OctoLeo entry in
+`/etc/apt/sources.list.d/` to avoid requests for the `i386` index.
+Keep the existing suite and keyring and use only one source.
+
+- In the website’s `.sources` block, add `Architectures: amd64` above `Signed-By:` if missing.
+- In `gitea.list`, put `arch=amd64` before `signed-by=` inside the brackets on the OctoLeo line.
 
 ```bash
 sudo apt update
